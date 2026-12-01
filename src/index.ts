@@ -64,12 +64,14 @@ import {
   type EmbedProgress,
   type EmbedResult,
   type ChunkStrategy,
+  type SearchIndexes,
 } from "./store.js";
 import { createLLM } from "./llm.js";
-import type { Backend } from "./db.js";
+import { getBackend, type Backend } from "./db.js";
 import {
   setConfigSource,
   loadConfig,
+  isAbsentConfig,
   addCollection as collectionsAddCollection,
   removeCollection as collectionsRemoveCollection,
   renameCollection as collectionsRenameCollection,
@@ -113,7 +115,7 @@ export type { Backend, InternalStore };
 
 // Re-export utility functions and types used by frontends
 export { extractSnippet, addLineNumbers, DEFAULT_MULTI_GET_MAX_BYTES };
-export type { ChunkStrategy } from "./store.js";
+export type { ChunkStrategy, SearchIndexes } from "./store.js";
 
 // Re-export getDefaultDbPath for CLI/MCP that need the default database location
 export { getDefaultDbPath } from "./store.js";
@@ -175,6 +177,8 @@ export interface SearchOptions {
   explain?: boolean;
   /** Chunk strategy: "auto" (default, uses AST for code files) or "regex" (legacy) */
   chunkStrategy?: ChunkStrategy;
+  /** Indexes to read (Postgres): names or "all". Default: every index. */
+  indexes?: SearchIndexes;
 }
 
 /**
@@ -185,6 +189,8 @@ export interface LexSearchOptions {
   collection?: string;
   /** Restrict to documents whose path starts with any of these prefixes (OR). */
   pathPrefixes?: string[];
+  /** Indexes to read (Postgres): names or "all". Default: every index. */
+  indexes?: SearchIndexes;
 }
 
 /**
@@ -195,6 +201,8 @@ export interface VectorSearchOptions {
   collection?: string;
   /** Restrict to documents whose path starts with any of these prefixes (OR). */
   pathPrefixes?: string[];
+  /** Indexes to read (Postgres): names or "all". Default: every index. */
+  indexes?: SearchIndexes;
 }
 
 /**
@@ -218,6 +226,8 @@ export interface StoreOptions {
   configPath?: string;
   /** Inline collection config (mutually exclusive with `configPath`) */
   config?: CollectionConfig;
+  /** Index name; scopes this store's rows in a shared Postgres database (default "index") */
+  indexName?: string;
 }
 
 /**
@@ -395,8 +405,16 @@ export async function createStore(options: StoreOptions): Promise<QMDStore> {
     throw new Error("Provide either configPath or config, not both");
   }
 
+  // Every index shares one Postgres database: a silent "index" default would
+  // write into whichever store also took it.
+  if (!options.indexName && getBackend() === "postgres") {
+    throw new Error(
+      "qmd: createStore needs an explicit indexName on the Postgres backend",
+    );
+  }
+
   // Create the internal store (opens DB, creates tables)
-  const internal = createStoreInternal(options.dbPath);
+  const internal = createStoreInternal(options.dbPath, options.indexName);
   const db = internal.db;
 
   // Track whether we have a YAML config path for write-through
@@ -408,7 +426,9 @@ export async function createStore(options: StoreOptions): Promise<QMDStore> {
     // YAML mode: inject config source for write-through, sync to DB
     setConfigSource({ configPath: options.configPath });
     config = loadConfig();
-    syncConfigToDb(db, config);
+    // An absent file loads as empty and would delete this index's registry rows;
+    // the read that produced `config` decides, not a later existence check.
+    if (!isAbsentConfig(config)) syncConfigToDb(db, config);
   } else if (options.config) {
     // Inline config mode: inject config source for mutations, sync to DB
     setConfigSource({ config: options.config });
@@ -458,6 +478,7 @@ export async function createStore(options: StoreOptions): Promise<QMDStore> {
           candidateLimit: opts.candidateLimit,
           skipRerank,
           chunkStrategy: opts.chunkStrategy,
+          indexes: opts.indexes,
         });
       }
 
@@ -472,10 +493,18 @@ export async function createStore(options: StoreOptions): Promise<QMDStore> {
         candidateLimit: opts.candidateLimit,
         skipRerank,
         chunkStrategy: opts.chunkStrategy,
+        indexes: opts.indexes,
       });
     },
     searchLex: async (q, opts) =>
-      internal.searchFTS(q, opts?.limit, opts?.collection, opts?.pathPrefixes),
+      internal.searchFTS(
+        q,
+        opts?.limit,
+        opts?.collection,
+        opts?.pathPrefixes,
+        undefined,
+        opts?.indexes,
+      ),
     searchVector: async (q, opts) =>
       internal.searchVec(
         q,
@@ -485,6 +514,8 @@ export async function createStore(options: StoreOptions): Promise<QMDStore> {
         undefined,
         undefined,
         opts?.pathPrefixes,
+        undefined,
+        opts?.indexes,
       ),
     expandQuery: async (q, opts) =>
       internal.expandQuery(q, undefined, opts?.intent),

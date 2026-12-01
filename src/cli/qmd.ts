@@ -1,4 +1,4 @@
-import { isBun, openDatabase } from "../db.js";
+import { getBackend, isBun, openDatabase } from "../db.js";
 import type { Database, SQLiteValue } from "../db.js";
 import fastGlob from "fast-glob";
 import { execSync, spawn as nodeSpawn } from "child_process";
@@ -101,6 +101,10 @@ import {
   generateEmbeddings,
   maybeAdoptLegacyEmbeddingFingerprint,
   syncConfigToDb,
+  deleteStoreConfig,
+  indexScope,
+  searchIndexCollectionNames,
+  type SearchIndexes,
   type ReindexResult,
   type ReindexTimings,
   type ChunkStrategy,
@@ -166,7 +170,7 @@ let currentIndexName = "index";
 
 function getStore(): ReturnType<typeof createStore> {
   if (!store) {
-    store = createStore(storeDbPathOverride);
+    store = createStore(storeDbPathOverride, currentIndexName);
     // Sync YAML config into SQLite store_collections so store.ts reads from DB
     // Validate the configured models BEFORE the catch below. A model field
     // qmd cannot parse is a configuration error the user must see: swallowing
@@ -179,7 +183,11 @@ function getStore(): ReturnType<typeof createStore> {
 
     try {
       const config = loadConfig();
-      syncConfigToDb(store.db, config);
+      // An empty config would delete every registry row of this index; a host
+      // without the index's store file must not do that (read verbs included).
+      if (configExists()) syncConfigToDb(store.db, config);
+      else if (process.env.QMD_DEBUG === "1")
+        console.error(`qmd: no ${getConfigPath()}; skipping config sync`);
       // Install the configuration and let the backend be BUILT from it.
       //
       // Constructing a LlamaCpp here instead -- even one with URL-valued roles
@@ -212,10 +220,11 @@ function getDb(): Database {
 /** Re-sync YAML config into SQLite after CLI mutations (add/remove/rename collection, context changes) */
 function resyncConfig(): void {
   const s = getStore();
+  if (!configExists()) return; // as getStore: never sync an absent store file
   try {
     const config = loadConfig();
     // Clear config hash to force re-sync
-    s.db.prepare(`DELETE FROM store_config WHERE key = 'config_hash'`).run();
+    deleteStoreConfig(s.db, "config_hash");
     syncConfigToDb(s.db, config);
   } catch {
     // Config may not exist — that's fine
@@ -516,7 +525,7 @@ function initLocalIndex(): void {
     ensureModelsConfiguredForCli();
   }
 
-  const localStore = createStore(dbPath);
+  const localStore = createStore(dbPath, currentIndexName);
   syncConfigToDb(localStore.db, loadConfig());
   localStore.close();
 
@@ -562,13 +571,25 @@ async function showStatus(): Promise<void> {
   // Collections info (from YAML + database stats)
   const collections = listCollections(db);
 
-  // Overall stats
+  // Overall stats (this index's documents on Postgres)
+  const scope = indexScope(db, "d");
+  const scopeSql = scope?.sql ?? "";
+  const scopeParams = scope?.params ?? [];
   const totalDocs = db
-    .prepare(`SELECT COUNT(*) as count FROM documents WHERE active = 1`)
-    .get() as { count: number };
-  const vectorCount = db
-    .prepare(`SELECT COUNT(*) as count FROM content_vectors`)
-    .get() as { count: number };
+    .prepare(
+      `SELECT COUNT(*) as count FROM documents d WHERE d.active = 1 ${scopeSql}`,
+    )
+    .get(...scopeParams) as { count: number };
+  const vectorCount = (
+    scope
+      ? db
+          .prepare(
+            `SELECT COUNT(*) as count FROM content_vectors cv
+             WHERE cv.hash IN (SELECT d.hash FROM documents d WHERE d.active = 1 ${scopeSql})`,
+          )
+          .get(...scopeParams)
+      : db.prepare(`SELECT COUNT(*) as count FROM content_vectors`).get()
+  ) as { count: number };
   const statusEmbedModel = resolveEmbedModelForCli();
   const needsEmbedding = getHashesNeedingEmbedding(
     db,
@@ -579,9 +600,9 @@ async function showStatus(): Promise<void> {
   // Most recent update across all collections
   const mostRecent = db
     .prepare(
-      `SELECT MAX(modified_at) as latest FROM documents WHERE active = 1`,
+      `SELECT MAX(d.modified_at) as latest FROM documents d WHERE d.active = 1 ${scopeSql}`,
     )
-    .get() as { latest: string | null };
+    .get(...scopeParams) as { latest: string | null };
 
   console.log(`${c.bold}QMD Status${c.reset}\n`);
   if (backend === "postgres") {
@@ -1381,7 +1402,13 @@ function getDocument(
   const parsedIndexPath = isVirtualPath(inputPath)
     ? parseVirtualPath(inputPath)
     : null;
-  if (parsedIndexPath) {
+  // Postgres: every index shares one database and findDocument resolves the
+  // ?index= tag itself; switching would sync that index's (maybe absent)
+  // config. SQLite: the tag names another database file, so switch.
+  if (
+    parsedIndexPath &&
+    !(parsedIndexPath.indexName && getBackend() === "postgres")
+  ) {
     if (parsedIndexPath.indexName) {
       setIndexName(parsedIndexPath.indexName);
       setConfigIndexName(parsedIndexPath.indexName);
@@ -1468,6 +1495,10 @@ function multiGet(
   fullPath: boolean = false,
 ): void {
   const db = getDb();
+  // Caller's own index on Postgres (accepted limit: a foreign hit opens by `get`).
+  const scope = indexScope(db, "d");
+  const scopeSql = scope?.sql ?? "";
+  const scopeParams = scope?.params ?? [];
 
   // Check if it's a comma-separated list or a glob pattern
   const isCommaSeparated =
@@ -1514,10 +1545,14 @@ function multiGet(
               d.path
             FROM documents d
             JOIN content ON content.hash = d.hash
-            WHERE d.collection = ? AND d.path = ? AND d.active = 1
+            WHERE d.collection = ? AND d.path = ? AND d.active = 1 ${scopeSql}
           `,
             )
-            .get(parsed.collectionName, parsed.path) as typeof doc;
+            .get(
+              parsed.collectionName,
+              parsed.path,
+              ...scopeParams,
+            ) as typeof doc;
         }
       } else {
         // Try exact match on path
@@ -1531,11 +1566,11 @@ function multiGet(
             d.path
           FROM documents d
           JOIN content ON content.hash = d.hash
-          WHERE d.path = ? AND d.active = 1
+          WHERE d.path = ? AND d.active = 1 ${scopeSql}
           LIMIT 1
         `,
           )
-          .get(name) as {
+          .get(name, ...scopeParams) as {
           virtual_path: string;
           body_length: number;
           collection: string;
@@ -1554,11 +1589,11 @@ function multiGet(
               d.path
             FROM documents d
             JOIN content ON content.hash = d.hash
-            WHERE d.path LIKE ? AND d.active = 1
+            WHERE d.path LIKE ? AND d.active = 1 ${scopeSql}
             LIMIT 1
           `,
             )
-            .get(`%${name}`) as {
+            .get(`%${name}`, ...scopeParams) as {
             virtual_path: string;
             body_length: number;
             collection: string;
@@ -1631,10 +1666,10 @@ function multiGet(
               `
       SELECT d.hash as hash
       FROM documents d
-      WHERE d.collection = ? AND d.path = ? AND d.active = 1
+      WHERE d.collection = ? AND d.path = ? AND d.active = 1 ${scopeSql}
     `,
             )
-            .get(collection, path) as { hash: string } | null)
+            .get(collection, path, ...scopeParams) as { hash: string } | null)
         : null;
     const docid = docidRow?.hash ? docidRow.hash.slice(0, 6) : undefined;
 
@@ -1672,10 +1707,13 @@ function multiGet(
       SELECT content.doc as body, d.title
       FROM documents d
       JOIN content ON content.hash = d.hash
-      WHERE d.collection = ? AND d.path = ? AND d.active = 1
+      WHERE d.collection = ? AND d.path = ? AND d.active = 1 ${scopeSql}
     `,
       )
-      .get(collection, path) as { body: string; title: string } | null;
+      .get(collection, path, ...scopeParams) as {
+      body: string;
+      title: string;
+    } | null;
 
     if (!doc) continue;
 
@@ -1825,6 +1863,9 @@ function multiGet(
 // List files in virtual file tree
 function listFiles(pathArg?: string): void {
   const db = getDb();
+  const scope = indexScope(db, "d");
+  const scopeSql = scope?.sql ?? "";
+  const scopeParams = scope?.params ?? [];
 
   if (!pathArg) {
     // No argument - list all collections
@@ -1845,10 +1886,10 @@ function listFiles(pathArg?: string): void {
           `
         SELECT COUNT(*) as file_count
         FROM documents d
-        WHERE d.collection = ? AND d.active = 1
+        WHERE d.collection = ? AND d.active = 1 ${scopeSql}
       `,
         )
-        .get(coll.name) as { file_count: number } | null;
+        .get(coll.name, ...scopeParams) as { file_count: number } | null;
 
       return {
         name: coll.name,
@@ -1953,20 +1994,20 @@ function listFiles(pathArg?: string): void {
       SELECT d.path, d.title, d.modified_at, LENGTH(ct.doc) as size
       FROM documents d
       JOIN content ct ON d.hash = ct.hash
-      WHERE d.collection = ? AND d.path LIKE ? AND d.active = 1
+      WHERE d.collection = ? AND d.path LIKE ? AND d.active = 1 ${scopeSql}
       ORDER BY d.path
     `;
-    params = [coll.name, `${pathPrefix}%`];
+    params = [coll.name, `${pathPrefix}%`, ...scopeParams];
   } else {
     // List all files in the collection
     query = `
       SELECT d.path, d.title, d.modified_at, LENGTH(ct.doc) as size
       FROM documents d
       JOIN content ct ON d.hash = ct.hash
-      WHERE d.collection = ? AND d.active = 1
+      WHERE d.collection = ? AND d.active = 1 ${scopeSql}
       ORDER BY d.path
     `;
-    params = [coll.name];
+    params = [coll.name, ...scopeParams];
   }
 
   const files = db.prepare(query).all(...params) as {
@@ -2414,10 +2455,13 @@ function ensureModelsConfiguredForCli(): {
     const config = loadConfig();
     const models = resolveModels(config.models);
     const current = config.models ?? {};
+    // Never create the store file here: a stub with no collections would make
+    // the next open sync an empty registry and delete this index's rows.
     if (
-      current.embed !== models.embed ||
-      current.generate !== models.generate ||
-      current.rerank !== models.rerank
+      configExists() &&
+      (current.embed !== models.embed ||
+        current.generate !== models.generate ||
+        current.rerank !== models.rerank)
     ) {
       saveConfig({
         ...config,
@@ -2666,6 +2710,7 @@ type OutputOptions = {
   noExpand?: boolean; // vsearch: search the original query only
   chunkStrategy?: ChunkStrategy; // "auto" (default) or "regex"
   fullPath?: boolean; // Show realpath instead of qmd:// URI (relative to $PWD when subpath)
+  searchIndexes?: SearchIndexes; // --search-index a,b|all (Postgres); default: store default
 };
 
 // Highlight query terms in text (skip short words < 3 chars)
@@ -2827,16 +2872,20 @@ function outputResults(
   }
 
   // Helper to create qmd:// URI from displayPath
-  const toQmdPath = (displayPath: string) => {
+  // A hit from another index (Postgres) keeps the ?index= its row.file carries.
+  const toQmdPath = (displayPath: string, file?: string) => {
     const [collectionName, ...segments] = displayPath.split("/");
     if (!collectionName || segments.length === 0) {
       return `qmd://${displayPath}`;
     }
+    const foreign = file?.includes("?index=")
+      ? parseVirtualPath(file)?.indexName
+      : undefined;
     const indexName = getActiveIndexName();
     return buildVirtualPath(
       collectionName,
       segments.join("/"),
-      indexName === "index" ? undefined : indexName,
+      foreign ?? (indexName === "index" ? undefined : indexName),
     );
   };
 
@@ -2848,7 +2897,7 @@ function outputResults(
   const displayPathFor = (row: OutputRow): string => {
     // Always rebuild from displayPath so the active index name is included
     // as ?index=… for non-default indexes. row.file may not carry it.
-    const qmdUri = toQmdPath(row.displayPath);
+    const qmdUri = toQmdPath(row.displayPath, row.file);
     if (!opts.fullPath || !linkDbForPaths) return qmdUri;
     const absolute = resolveVirtualPath(linkDbForPaths, qmdUri);
     if (!absolute || !existsSync(absolute)) return qmdUri;
@@ -2927,7 +2976,7 @@ function outputResults(
       // With --full-path the visible label is the file's on-disk path
       // ($PWD-relative when in a subfolder; absolute realpath otherwise),
       // and the docid is omitted because the path is the identifier.
-      const virtualPath = toQmdPath(row.displayPath);
+      const virtualPath = toQmdPath(row.displayPath, row.file);
       const parsed = parseVirtualPath(virtualPath);
       const absolutePath = resolveVirtualPath(linkDb, virtualPath);
       const visiblePath = displayPathFor(row);
@@ -3112,16 +3161,23 @@ function outputResults(
 function resolveCollectionFilter(
   raw: string | string[] | undefined,
   useDefaults: boolean = false,
+  indexes?: SearchIndexes,
 ): string[] {
-  // If no filter specified and useDefaults is true, use default collections
+  // If no filter specified and useDefaults is true, use default collections:
+  // on Postgres those of every searched index, else this index's config.
   if (!raw && useDefaults) {
-    return getDefaultCollectionNames();
+    return (
+      searchIndexCollectionNames(getDb(), indexes) ??
+      getDefaultCollectionNames()
+    );
   }
   if (!raw) return [];
   const names = Array.isArray(raw) ? raw : [raw];
+  // -c applies within each searched index, so a name another index owns is valid.
+  const searched = searchIndexCollectionNames(getDb(), indexes, false) ?? [];
   const validated: string[] = [];
   for (const name of names) {
-    const coll = getCollectionFromYaml(name);
+    const coll = getCollectionFromYaml(name) ?? searched.includes(name);
     if (!coll) {
       console.error(`Collection not found: ${name}`);
       closeDb();
@@ -3253,12 +3309,24 @@ function search(query: string, opts: OutputOptions): void {
 
   // Validate collection filter (supports multiple -c flags)
   // Use default collections if none specified
-  const collectionNames = resolveCollectionFilter(opts.collection, true);
+  const collectionNames = resolveCollectionFilter(
+    opts.collection,
+    true,
+    opts.searchIndexes,
+  );
 
   // Use large limit for --all, otherwise fetch more than needed and let outputResults filter
   const fetchLimit = opts.all ? 100000 : Math.max(50, opts.limit * 2);
   const results = filterByCollections(
-    searchFTS(db, query, fetchLimit, collectionNames, opts.pathPrefixes),
+    searchFTS(
+      db,
+      query,
+      fetchLimit,
+      collectionNames,
+      opts.pathPrefixes,
+      true,
+      opts.searchIndexes,
+    ),
     collectionNames,
   );
 
@@ -3310,7 +3378,11 @@ async function vectorSearch(
 
   // Validate collection filter (supports multiple -c flags)
   // Use default collections if none specified
-  const collectionNames = resolveCollectionFilter(opts.collection, true);
+  const collectionNames = resolveCollectionFilter(
+    opts.collection,
+    true,
+    opts.searchIndexes,
+  );
 
   checkIndexHealth(store.db);
 
@@ -3319,6 +3391,7 @@ async function vectorSearch(
       let results = await vectorSearchQuery(store, query, {
         collection: collectionNames,
         pathPrefixes: opts.pathPrefixes,
+        indexes: opts.searchIndexes,
         limit: opts.all ? 500 : opts.limit || 10,
         minScore: opts.minScore || 0.3,
         intent: opts.intent,
@@ -3376,7 +3449,11 @@ async function querySearch(
 
   // Validate collection filter (supports multiple -c flags)
   // Use default collections if none specified
-  const collectionNames = resolveCollectionFilter(opts.collection, true);
+  const collectionNames = resolveCollectionFilter(
+    opts.collection,
+    true,
+    opts.searchIndexes,
+  );
 
   checkIndexHealth(store.db);
 
@@ -3411,6 +3488,7 @@ async function querySearch(
         results = await structuredSearch(store, structuredQueries, {
           collections: collectionNames.length > 0 ? collectionNames : undefined,
           pathPrefixes: opts.pathPrefixes,
+          indexes: opts.searchIndexes,
           limit: opts.all ? 500 : opts.limit || 10,
           minScore: opts.minScore || 0,
           candidateLimit: opts.candidateLimit,
@@ -3444,6 +3522,7 @@ async function querySearch(
         results = await hybridQuery(store, query, {
           collection: collectionNames,
           pathPrefixes: opts.pathPrefixes,
+          indexes: opts.searchIndexes,
           limit: opts.all ? 500 : opts.limit || 10,
           minScore: opts.minScore || 0,
           candidateLimit: opts.candidateLimit,
@@ -3557,6 +3636,26 @@ export function normalizePathPrefixes(
   return cleaned.length > 0 ? cleaned : undefined;
 }
 
+/**
+ * `--search-index a,b` or `all`; absent leaves the store default (every index).
+ * An empty or comma-only value is a usage error, never a silent "all".
+ */
+function parseSearchIndexes(raw: unknown): SearchIndexes | undefined {
+  if (typeof raw !== "string") return undefined;
+  if (raw.trim() === "all") return "all";
+  const names = raw
+    .split(",")
+    .map((n) => n.trim())
+    .filter(Boolean);
+  if (names.length === 0) {
+    console.error(
+      `--search-index needs index names (a,b) or 'all'; got '${raw}'`,
+    );
+    process.exit(1);
+  }
+  return names;
+}
+
 // Parse CLI arguments using util.parseArgs
 function parseCLI() {
   const { values, positionals } = parseArgs({
@@ -3566,6 +3665,7 @@ function parseCLI() {
       index: {
         type: "string",
       },
+      "search-index": { type: "string" }, // search/vsearch/query: indexes to read (a,b or all)
       context: {
         type: "string",
       },
@@ -3705,6 +3805,7 @@ function parseCLI() {
     intent: values.intent as string | undefined,
     chunkStrategy: parseChunkStrategy(values["chunk-strategy"]),
     fullPath: !!values["full-path"],
+    searchIndexes: parseSearchIndexes(values["search-index"]),
   };
 
   return {
@@ -4336,6 +4437,7 @@ function showHelp(): void {
   console.log("Global options:");
   console.log(
     "  --index <name>             - Use a named index (default: index)",
+    "  --search-index <a,b|all>   - search/vsearch/query: indexes to read on Postgres (default: all)",
   );
   console.log(
     "  QMD_EDITOR_URI             - Editor link template for clickable TTY search output",
@@ -4753,10 +4855,13 @@ async function checkEmbeddingVectorSamples(
   fingerprint: string,
   sampleSize: number = 3,
 ): Promise<DoctorVectorSampleResult> {
+  const scope = indexScope(db, "d");
   const activeDocs = (
     db
-      .prepare(`SELECT COUNT(*) AS count FROM documents WHERE active = 1`)
-      .get() as { count: number }
+      .prepare(
+        `SELECT COUNT(*) AS count FROM documents d WHERE d.active = 1 ${scope?.sql ?? ""}`,
+      )
+      .get(...(scope?.params ?? [])) as { count: number }
   ).count;
   if (activeDocs === 0) {
     return { ok: true, details: "no active documents indexed" };
@@ -4779,7 +4884,7 @@ async function checkEmbeddingVectorSamples(
       `
     SELECT cv.hash, cv.seq, c.doc AS body, MIN(d.path) AS path
     FROM content_vectors cv
-    JOIN documents d ON d.hash = cv.hash AND d.active = 1
+    JOIN documents d ON d.hash = cv.hash AND d.active = 1 ${scope?.sql ?? ""}
     JOIN content c ON c.hash = cv.hash
     WHERE cv.model = ? AND cv.embed_fingerprint = ?
     GROUP BY cv.hash, cv.seq, c.doc
@@ -4787,7 +4892,7 @@ async function checkEmbeddingVectorSamples(
     LIMIT ?
   `,
     )
-    .all(model, fingerprint, sampleSize) as {
+    .all(...(scope?.params ?? []), model, fingerprint, sampleSize) as {
     hash: string;
     seq: number;
     body: string;
@@ -5852,7 +5957,11 @@ if (isMain) {
         process.removeAllListeners("SIGINT");
         const { startMcpHttpServer } = await import("../mcp/server.js");
         try {
-          await startMcpHttpServer(port, { dbPath: getDbPath(), host });
+          await startMcpHttpServer(port, {
+            dbPath: getDbPath(),
+            indexName: getActiveIndexName(),
+            host,
+          });
         } catch (e: unknown) {
           if (
             typeof e === "object" &&
@@ -5870,7 +5979,10 @@ if (isMain) {
       } else {
         // Default: stdio transport
         const { startMcpServer } = await import("../mcp/server.js");
-        await startMcpServer({ dbPath: getDbPath() });
+        await startMcpServer({
+          dbPath: getDbPath(),
+          indexName: getActiveIndexName(),
+        });
       }
       break;
     }

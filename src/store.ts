@@ -82,6 +82,101 @@ function isPostgresDb(db: Database): boolean {
   return getDbBackend(db) === "postgres";
 }
 
+// Index name per opened DB: the --index value. Postgres rows are scoped by it
+// because every index shares one database; SQLite is one file per index.
+const dbIndexMap = new WeakMap<Database, string>();
+
+function registerDbIndex(db: Database, indexName: string): void {
+  dbIndexMap.set(db, indexName);
+}
+
+function getDbIndex(db: Database): string {
+  return dbIndexMap.get(db) ?? "index";
+}
+
+/** `AND <alias>.index_name = ?` on Postgres; null on SQLite (no column). */
+export function indexScope(
+  db: Database,
+  alias: string,
+  indexName: string = getDbIndex(db),
+): { sql: string; params: string[] } | null {
+  if (!isPostgresDb(db)) return null;
+  return { sql: `AND ${alias}.index_name = ?`, params: [indexName] };
+}
+
+/**
+ * A `qmd://...?index=<name>` path names another index's document (Postgres).
+ * Returns that index and the path without the tag; SQLite and untagged paths
+ * resolve in the caller's own index.
+ */
+function splitIndexTag(
+  db: Database,
+  filepath: string,
+): { path: string; indexName: string } {
+  const own = { path: filepath, indexName: getDbIndex(db) };
+  if (!isPostgresDb(db) || !filepath.startsWith("qmd://")) return own;
+  const parsed = parseVirtualPath(filepath);
+  if (!parsed?.indexName) return own;
+  return {
+    path: buildVirtualPath(parsed.collectionName, parsed.path),
+    indexName: parsed.indexName,
+  };
+}
+
+/** Which indexes a search reads: named ones, or every index in the database. */
+export type SearchIndexes = string[] | "all";
+
+// Search reads every index unless narrowed (D2: the unfiltered vector path is
+// the fast one). false makes the caller's own index the default.
+const SEARCH_ALL_INDEXES_BY_DEFAULT = true;
+
+/** Read-scope filter for a search on Postgres; null means every index. */
+function searchIndexFilter(
+  db: Database,
+  column: string,
+  indexes?: SearchIndexes,
+): { sql: string; params: string[] } | null {
+  if (!isPostgresDb(db)) return null;
+  const names =
+    indexes ?? (SEARCH_ALL_INDEXES_BY_DEFAULT ? "all" : [getDbIndex(db)]);
+  return names === "all" ? null : buildCollectionFilterClause(column, names);
+}
+
+/**
+ * Collection names registered in the searched indexes (Postgres): the
+ * include_by_default ones, or all with `defaultsOnly=false`. null on SQLite,
+ * where the caller's own config is the whole registry.
+ */
+export function searchIndexCollectionNames(
+  db: Database,
+  indexes?: SearchIndexes,
+  defaultsOnly: boolean = true,
+): string[] | null {
+  if (!isPostgresDb(db)) return null;
+  const filter = searchIndexFilter(db, "index_name", indexes);
+  const where = [
+    ...(defaultsOnly ? ["COALESCE(include_by_default, 1) = 1"] : []),
+    ...(filter ? [filter.sql] : []),
+  ];
+  const rows = db
+    .prepare(
+      `SELECT DISTINCT name FROM store_collections${where.length ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY name`,
+    )
+    .all(...(filter?.params ?? [])) as { name: string }[];
+  return rows.map((r) => r.name);
+}
+
+/** A hit from another index than the caller's carries `?index=` (buildVirtualPath). */
+function tagForeignIndex(
+  db: Database,
+  filepath: string,
+  indexName?: string | null,
+): string {
+  return indexName && indexName !== getDbIndex(db)
+    ? `${filepath}?index=${encodeURIComponent(indexName)}`
+    : filepath;
+}
+
 function getPostgresUrl(): string {
   const url = process.env.QMD_POSTGRES_URL?.trim();
   if (!url) {
@@ -799,6 +894,7 @@ export function toVirtualPath(
 ): string | null {
   // Get all collections from DB
   const collections = getStoreCollections(db);
+  const scope = indexScope(db, "d") ?? NO_SCOPE;
 
   // Find which collection this absolute path belongs to
   for (const coll of collections) {
@@ -817,11 +913,13 @@ export function toVirtualPath(
           `
         SELECT d.path
         FROM documents d
-        WHERE d.collection = ? AND d.path = ? AND d.active = 1
+        WHERE d.collection = ? AND d.path = ? AND d.active = 1 ${scope.sql}
         LIMIT 1
       `,
         )
-        .get(coll.name, relativePath) as { path: string } | null;
+        .get(coll.name, relativePath, ...scope.params) as {
+        path: string;
+      } | null;
 
       if (doc) {
         return buildVirtualPath(coll.name, relativePath);
@@ -1215,6 +1313,31 @@ function initializeSqliteDatabase(db: Database): void {
 }
 
 function initializePostgresDatabase(db: Database): void {
+  // Fail closed on a pre-scope or half-migrated database (phase A without
+  // phase B): the owner mapping is an operator input, so qmd never migrates
+  // itself and never writes unscoped rows.
+  const scopeCheck = db
+    .prepare(
+      `SELECT
+         to_regclass('documents') IS NOT NULL AS has_documents,
+         EXISTS (
+           SELECT 1 FROM pg_attribute
+           WHERE attrelid = to_regclass('documents') AND attname = 'index_name'
+             AND attnotnull AND NOT attisdropped
+         ) AND EXISTS (
+           SELECT 1 FROM pg_constraint c
+           JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY (c.conkey)
+           WHERE c.conrelid = to_regclass('store_collections') AND c.contype = 'p'
+             AND a.attname = 'index_name'
+         ) AS migrated`,
+    )
+    .get() as { has_documents: boolean; migrated: boolean };
+  if (scopeCheck.has_documents && !scopeCheck.migrated) {
+    throw new Error(
+      "qmd: the Postgres store has no documents.index_name; run migrations/postgres/0001-index-scope.sql first",
+    );
+  }
+
   db.exec(`CREATE EXTENSION IF NOT EXISTS vector`);
 
   // Drop legacy tables that are now managed in YAML
@@ -1235,6 +1358,7 @@ function initializePostgresDatabase(db: Database): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS documents (
       id BIGSERIAL PRIMARY KEY,
+      index_name TEXT NOT NULL,
       collection TEXT NOT NULL,
       path TEXT NOT NULL,
       title TEXT NOT NULL,
@@ -1243,12 +1367,12 @@ function initializePostgresDatabase(db: Database): void {
       modified_at TEXT NOT NULL,
       active INTEGER NOT NULL DEFAULT 1,
       FOREIGN KEY (hash) REFERENCES content(hash) ON DELETE CASCADE,
-      UNIQUE(collection, path)
+      CONSTRAINT documents_index_collection_path_key UNIQUE (index_name, collection, path)
     )
   `);
 
   db.exec(
-    `CREATE INDEX IF NOT EXISTS idx_documents_collection ON documents(collection, active)`,
+    `CREATE INDEX IF NOT EXISTS idx_documents_index_collection ON documents(index_name, collection, active)`,
   );
   db.exec(`CREATE INDEX IF NOT EXISTS idx_documents_hash ON documents(hash)`);
   db.exec(
@@ -1295,21 +1419,25 @@ function initializePostgresDatabase(db: Database): void {
   // backends, so Postgres needs the same table SQLite gets.
   db.exec(`
     CREATE TABLE IF NOT EXISTS store_collections (
-      name TEXT PRIMARY KEY,
+      index_name TEXT NOT NULL,
+      name TEXT NOT NULL,
       path TEXT NOT NULL,
       pattern TEXT NOT NULL DEFAULT '**/*.md',
       ignore_patterns TEXT,
       include_by_default INTEGER DEFAULT 1,
       update_command TEXT,
-      context TEXT
+      context TEXT,
+      PRIMARY KEY (index_name, name)
     )
   `);
 
-  // Store config — key-value metadata (config_hash, global_context).
+  // Store config — key-value metadata (config_hash, global_context), per index.
   db.exec(`
     CREATE TABLE IF NOT EXISTS store_config (
-      key TEXT PRIMARY KEY,
-      value TEXT
+      index_name TEXT NOT NULL,
+      key TEXT NOT NULL,
+      value TEXT,
+      PRIMARY KEY (index_name, key)
     )
   `);
 
@@ -1374,10 +1502,52 @@ function rowToNamedCollection(row: StoreCollectionRow): NamedCollection {
   };
 }
 
-export function getStoreCollections(db: Database): NamedCollection[] {
+// Registry and config rows are per index on Postgres (one shared database);
+// SQLite has no index_name column, so the scope is empty there.
+const NO_SCOPE = { sql: "", params: [] as string[] };
+
+/** Upsert one store_config row of this index. */
+function putStoreConfig(db: Database, key: string, value: string): void {
+  if (isPostgresDb(db)) {
+    db.prepare(
+      `INSERT INTO store_config (index_name, key, value) VALUES (?, ?, ?) ON CONFLICT(index_name, key) DO UPDATE SET value = excluded.value`,
+    ).run(getDbIndex(db), key, value);
+  } else {
+    db.prepare(
+      `INSERT INTO store_config (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    ).run(key, value);
+  }
+}
+
+function getStoreConfig(
+  db: Database,
+  key: string,
+  indexName?: string,
+): string | undefined {
+  const s = indexScope(db, "store_config", indexName) ?? NO_SCOPE;
+  const row = db
+    .prepare(`SELECT value FROM store_config WHERE key = ? ${s.sql}`)
+    .get(key, ...s.params) as { value: string } | null | undefined;
+  return row?.value;
+}
+
+/** Delete one store_config row of this index. */
+export function deleteStoreConfig(db: Database, key: string): void {
+  const s = indexScope(db, "store_config") ?? NO_SCOPE;
+  db.prepare(`DELETE FROM store_config WHERE key = ? ${s.sql}`).run(
+    key,
+    ...s.params,
+  );
+}
+
+export function getStoreCollections(
+  db: Database,
+  indexName?: string,
+): NamedCollection[] {
+  const s = indexScope(db, "store_collections", indexName) ?? NO_SCOPE;
   const rows = db
-    .prepare(`SELECT * FROM store_collections`)
-    .all() as StoreCollectionRow[];
+    .prepare(`SELECT * FROM store_collections WHERE 1 = 1 ${s.sql}`)
+    .all(...s.params) as StoreCollectionRow[];
   return rows.map(rowToNamedCollection);
 }
 
@@ -1385,19 +1555,19 @@ export function getStoreCollection(
   db: Database,
   name: string,
 ): NamedCollection | null {
+  const s = indexScope(db, "store_collections") ?? NO_SCOPE;
   const row = db
-    .prepare(`SELECT * FROM store_collections WHERE name = ?`)
-    .get(name) as StoreCollectionRow | null | undefined;
+    .prepare(`SELECT * FROM store_collections WHERE name = ? ${s.sql}`)
+    .get(name, ...s.params) as StoreCollectionRow | null | undefined;
   if (row == null) return null;
   return rowToNamedCollection(row);
 }
 
-export function getStoreGlobalContext(db: Database): string | undefined {
-  const row = db
-    .prepare(`SELECT value FROM store_config WHERE key = 'global_context'`)
-    .get() as { value: string } | null | undefined;
-  if (row == null) return undefined;
-  return row.value || undefined;
+export function getStoreGlobalContext(
+  db: Database,
+  indexName?: string,
+): string | undefined {
+  return getStoreConfig(db, "global_context", indexName) || undefined;
 }
 
 export function getStoreContexts(
@@ -1413,11 +1583,12 @@ export function getStoreContexts(
   }
 
   // Collection contexts
+  const s = indexScope(db, "store_collections") ?? NO_SCOPE;
   const rows = db
     .prepare(
-      `SELECT name, context FROM store_collections WHERE context IS NOT NULL`,
+      `SELECT name, context FROM store_collections WHERE context IS NOT NULL ${s.sql}`,
     )
-    .all() as { name: string; context: string }[];
+    .all(...s.params) as { name: string; context: string }[];
   for (const row of rows) {
     const ctxMap = JSON.parse(row.context) as ContextMap;
     for (const [path, context] of Object.entries(ctxMap)) {
@@ -1433,11 +1604,13 @@ export function upsertStoreCollection(
   name: string,
   collection: Omit<Collection, "pattern"> & { pattern?: string | string[] },
 ): void {
+  // Postgres keys the row by (index_name, name); SQLite by name.
+  const idx = isPostgresDb(db) ? "index_name, " : "";
   db.prepare(
     `
-    INSERT INTO store_collections (name, path, pattern, ignore_patterns, include_by_default, update_command, context)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(name) DO UPDATE SET
+    INSERT INTO store_collections (${idx}name, path, pattern, ignore_patterns, include_by_default, update_command, context)
+    VALUES (${idx ? "?, " : ""}?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(${idx}name) DO UPDATE SET
       path = excluded.path,
       pattern = excluded.pattern,
       ignore_patterns = excluded.ignore_patterns,
@@ -1446,6 +1619,7 @@ export function upsertStoreCollection(
       context = excluded.context
   `,
   ).run(
+    ...(idx ? [getDbIndex(db)] : []),
     name,
     collection.path,
     // An array pattern (allowlist) is stored as JSON, the same way `ignore` on
@@ -1462,9 +1636,10 @@ export function upsertStoreCollection(
 }
 
 export function deleteStoreCollection(db: Database, name: string): boolean {
+  const s = indexScope(db, "store_collections") ?? NO_SCOPE;
   const result = db
-    .prepare(`DELETE FROM store_collections WHERE name = ?`)
-    .run(name);
+    .prepare(`DELETE FROM store_collections WHERE name = ? ${s.sql}`)
+    .run(name, ...s.params);
   return result.changes > 0;
 }
 
@@ -1473,17 +1648,18 @@ export function renameStoreCollection(
   oldName: string,
   newName: string,
 ): boolean {
+  const s = indexScope(db, "store_collections") ?? NO_SCOPE;
   // Check target doesn't exist
   const existing = db
-    .prepare(`SELECT name FROM store_collections WHERE name = ?`)
-    .get(newName) as { name: string } | null | undefined;
+    .prepare(`SELECT name FROM store_collections WHERE name = ? ${s.sql}`)
+    .get(newName, ...s.params) as { name: string } | null | undefined;
   if (existing != null) {
     throw new Error(`Collection '${newName}' already exists`);
   }
 
   const result = db
-    .prepare(`UPDATE store_collections SET name = ? WHERE name = ?`)
-    .run(newName, oldName);
+    .prepare(`UPDATE store_collections SET name = ? WHERE name = ? ${s.sql}`)
+    .run(newName, oldName, ...s.params);
   return result.changes > 0;
 }
 
@@ -1493,17 +1669,18 @@ export function updateStoreContext(
   path: string,
   text: string,
 ): boolean {
+  const s = indexScope(db, "store_collections") ?? NO_SCOPE;
   const row = db
-    .prepare(`SELECT context FROM store_collections WHERE name = ?`)
-    .get(collectionName) as { context: string | null } | null | undefined;
+    .prepare(`SELECT context FROM store_collections WHERE name = ? ${s.sql}`)
+    .get(collectionName, ...s.params) as
+    { context: string | null } | null | undefined;
   if (row == null) return false;
 
   const ctxMap: ContextMap = row.context ? JSON.parse(row.context) : {};
   ctxMap[path] = text;
-  db.prepare(`UPDATE store_collections SET context = ? WHERE name = ?`).run(
-    JSON.stringify(ctxMap),
-    collectionName,
-  );
+  db.prepare(
+    `UPDATE store_collections SET context = ? WHERE name = ? ${s.sql}`,
+  ).run(JSON.stringify(ctxMap), collectionName, ...s.params);
   return true;
 }
 
@@ -1512,9 +1689,11 @@ export function removeStoreContext(
   collectionName: string,
   path: string,
 ): boolean {
+  const s = indexScope(db, "store_collections") ?? NO_SCOPE;
   const row = db
-    .prepare(`SELECT context FROM store_collections WHERE name = ?`)
-    .get(collectionName) as { context: string | null } | null | undefined;
+    .prepare(`SELECT context FROM store_collections WHERE name = ? ${s.sql}`)
+    .get(collectionName, ...s.params) as
+    { context: string | null } | null | undefined;
   if (row == null) return false;
   if (!row.context) return false;
 
@@ -1523,10 +1702,9 @@ export function removeStoreContext(
 
   delete ctxMap[path];
   const newCtx = Object.keys(ctxMap).length > 0 ? JSON.stringify(ctxMap) : null;
-  db.prepare(`UPDATE store_collections SET context = ? WHERE name = ?`).run(
-    newCtx,
-    collectionName,
-  );
+  db.prepare(
+    `UPDATE store_collections SET context = ? WHERE name = ? ${s.sql}`,
+  ).run(newCtx, collectionName, ...s.params);
   return true;
 }
 
@@ -1535,27 +1713,23 @@ export function setStoreGlobalContext(
   value: string | undefined,
 ): void {
   if (value === undefined) {
-    db.prepare(`DELETE FROM store_config WHERE key = 'global_context'`).run();
+    deleteStoreConfig(db, "global_context");
   } else {
-    db.prepare(
-      `INSERT INTO store_config (key, value) VALUES ('global_context', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-    ).run(value);
+    putStoreConfig(db, "global_context", value);
   }
 }
 
 /**
  * Sync external config (YAML/inline) into SQLite store_collections.
  * External config always wins. Skips sync if config hash hasn't changed.
+ * On Postgres it reads, writes and deletes only this index's rows.
  */
 export function syncConfigToDb(db: Database, config: CollectionConfig): void {
   // Check config hash — skip sync if unchanged
   const configJson = JSON.stringify(config);
   const hash = createHash("sha256").update(configJson).digest("hex");
 
-  const existingHash = db
-    .prepare(`SELECT value FROM store_config WHERE key = 'config_hash'`)
-    .get() as { value: string } | null | undefined;
-  if (existingHash != null && existingHash.value === hash) {
+  if (getStoreConfig(db, "config_hash") === hash) {
     return; // Config unchanged, skip sync
   }
 
@@ -1566,27 +1740,20 @@ export function syncConfigToDb(db: Database, config: CollectionConfig): void {
     upsertStoreCollection(db, name, coll);
   }
 
-  // Delete collections not in config
+  // Delete collections not in config (this index's rows only)
+  const s = indexScope(db, "store_collections") ?? NO_SCOPE;
   const dbCollections = db
-    .prepare(`SELECT name FROM store_collections`)
-    .all() as { name: string }[];
+    .prepare(`SELECT name FROM store_collections WHERE 1 = 1 ${s.sql}`)
+    .all(...s.params) as { name: string }[];
   for (const row of dbCollections) {
-    if (!configNames.has(row.name)) {
-      db.prepare(`DELETE FROM store_collections WHERE name = ?`).run(row.name);
-    }
+    if (!configNames.has(row.name)) deleteStoreCollection(db, row.name);
   }
 
   // Sync global context
-  if (config.global_context !== undefined) {
-    setStoreGlobalContext(db, config.global_context);
-  } else {
-    setStoreGlobalContext(db, undefined);
-  }
+  setStoreGlobalContext(db, config.global_context);
 
   // Save config hash
-  db.prepare(
-    `INSERT INTO store_config (key, value) VALUES ('config_hash', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-  ).run(hash);
+  putStoreConfig(db, "config_hash", hash);
 }
 
 export function isSqliteVecAvailable(): boolean {
@@ -1656,8 +1823,12 @@ function ensurePgVectorTableInternal(db: Database, dimensions: number): void {
   if (tableInfo) {
     const match = tableInfo.embedding_type.match(/^halfvec\((\d+)\)$/);
     const existingDims = match?.[1] ? parseInt(match[1], 10) : null;
+    // `vectors` is shared by every index: never drop it, refuse like SQLite.
     if (existingDims !== dimensions) {
-      db.exec(`DROP TABLE IF EXISTS vectors`);
+      throw new Error(
+        `Embedding dimension mismatch: the shared Postgres vectors table is ${tableInfo.embedding_type} but the current model produces halfvec(${dimensions}). ` +
+          `Every index in this database must embed with the same model.`,
+      );
     }
   }
 
@@ -1760,6 +1931,7 @@ export type Store = {
     collectionName?: string | string[],
     pathPrefixes?: string[],
     withContext?: boolean,
+    indexes?: SearchIndexes,
   ) => SearchResult[];
   searchVec: (
     query: string,
@@ -1770,6 +1942,7 @@ export type Store = {
     precomputedEmbedding?: number[],
     pathPrefixes?: string[],
     withContext?: boolean,
+    indexes?: SearchIndexes,
   ) => Promise<SearchResult[]>;
 
   // Query expansion & reranking
@@ -1932,12 +2105,13 @@ function loadActiveDocuments(
   db: Database,
   collectionName: string,
 ): Map<string, KnownDocument> {
+  const s = indexScope(db, "documents") ?? NO_SCOPE;
   const rows = db
     .prepare(
       `SELECT id, path, hash, title, modified_at FROM documents
-       WHERE collection = ? AND active = 1`,
+       WHERE collection = ? AND active = 1 ${s.sql}`,
     )
-    .all(collectionName) as (KnownDocument & { path: string })[];
+    .all(collectionName, ...s.params) as (KnownDocument & { path: string })[];
   return new Map(rows.map(({ path, ...doc }) => [path, doc]));
 }
 
@@ -2517,6 +2691,7 @@ function getPendingEmbeddingDocs(
 ): PendingEmbeddingDoc[] {
   const collectionFilter = collection ? `AND d.collection = ?` : ``;
   const pathFilter = buildPathFilterClause("d.path", pathPrefixes);
+  const scope = indexScope(db, "d") ?? NO_SCOPE;
   // Byte length of the document body. SQLite spells it length(CAST(x AS BLOB));
   // Postgres has no BLOB type and spells it octet_length(). Both are wrapped in
   // an aggregate because the query groups by d.hash and c.doc is not a grouping
@@ -2540,6 +2715,7 @@ function getPendingEmbeddingDocs(
         AND (v.hash IS NULL OR v.chunk_count < v.expected_chunks)
         ${collectionFilter}
         ${pathFilter ? `AND ${pathFilter.sql}` : ``}
+        ${scope.sql}
       GROUP BY d.hash
       ORDER BY MIN(d.path)
     `);
@@ -2548,6 +2724,7 @@ function getPendingEmbeddingDocs(
       fingerprint,
       ...(collection ? [collection] : []),
       ...(pathFilter?.params ?? []),
+      ...scope.params,
     ) as PendingEmbeddingDoc[];
   });
 }
@@ -3063,9 +3240,10 @@ export async function generateEmbeddings(
  * - postgres backend: QMD_POSTGRES_URL
  *
  * @param dbPath - SQLite file path or PostgreSQL connection URL
+ * @param indexName - the --index value; scopes Postgres rows to this index
  * @returns Store instance with all methods bound to the database
  */
-export function createStore(dbPath?: string): Store {
+export function createStore(dbPath?: string, indexName = "index"): Store {
   const backend = getBackend();
   // `dbPath` is a SQLite FILE PATH and is meaningful only to the sqlite
   // backend. Callers pass the project-local .qmd/index.sqlite whenever a
@@ -3078,6 +3256,7 @@ export function createStore(dbPath?: string): Store {
       ? openPgDatabase(resolvedPath)
       : openDatabase(resolvedPath);
   registerDbBackend(db, backend);
+  registerDbIndex(db, indexName);
   initializeDatabase(db);
 
   const store: Store = {
@@ -3141,7 +3320,17 @@ export function createStore(dbPath?: string): Store {
       collectionName?: string | string[],
       pathPrefixes?: string[],
       withContext?: boolean,
-    ) => searchFTS(db, query, limit, collectionName, pathPrefixes, withContext),
+      indexes?: SearchIndexes,
+    ) =>
+      searchFTS(
+        db,
+        query,
+        limit,
+        collectionName,
+        pathPrefixes,
+        withContext,
+        indexes,
+      ),
     searchVec: (
       query: string,
       model: string,
@@ -3151,6 +3340,7 @@ export function createStore(dbPath?: string): Store {
       precomputedEmbedding?: number[],
       pathPrefixes?: string[],
       withContext?: boolean,
+      indexes?: SearchIndexes,
     ) =>
       searchVec(
         db,
@@ -3162,6 +3352,7 @@ export function createStore(dbPath?: string): Store {
         precomputedEmbedding,
         pathPrefixes,
         withContext,
+        indexes,
       ),
 
     // Query expansion & reranking
@@ -3493,6 +3684,7 @@ export function getHashesNeedingEmbedding(
 ): number {
   const collectionFilter = collection ? `AND d.collection = ?` : ``;
   const pathFilter = buildPathFilterClause("d.path", pathPrefixes);
+  const scope = indexScope(db, "d") ?? NO_SCOPE;
   const fingerprint = getEmbeddingFingerprint(model);
   return withLazyContentVectorMigration(db, () => {
     const stmt = db.prepare(`
@@ -3508,12 +3700,14 @@ export function getHashesNeedingEmbedding(
         AND (v.hash IS NULL OR v.chunk_count < v.expected_chunks)
         ${collectionFilter}
         ${pathFilter ? `AND ${pathFilter.sql}` : ``}
+        ${scope.sql}
     `);
     const result = stmt.get(
       model,
       fingerprint,
       ...(collection ? [collection] : []),
       ...(pathFilter?.params ?? []),
+      ...scope.params,
     ) as { count: number };
     return result.count;
   });
@@ -3553,6 +3747,7 @@ export async function maybeAdoptLegacyEmbeddingFingerprint(
     };
   }
 
+  const scope = indexScope(db, "d") ?? NO_SCOPE;
   const sample = withLazyContentVectorMigration(
     db,
     () =>
@@ -3561,7 +3756,7 @@ export async function maybeAdoptLegacyEmbeddingFingerprint(
           `
     SELECT cv.hash, cv.seq, cv.pos, cv.total_chunks, c.doc AS body, MIN(d.path) AS path
     FROM content_vectors cv
-    JOIN documents d ON d.hash = cv.hash AND d.active = 1
+    JOIN documents d ON d.hash = cv.hash AND d.active = 1 ${scope.sql}
     JOIN content c ON c.hash = cv.hash
     WHERE cv.model = ? AND cv.embed_fingerprint = ''
     GROUP BY cv.hash, cv.seq, cv.pos, cv.total_chunks, c.doc
@@ -3569,7 +3764,7 @@ export async function maybeAdoptLegacyEmbeddingFingerprint(
     LIMIT 1
   `,
         )
-        .get(model) as
+        .get(...scope.params, model) as
         | {
             hash: string;
             seq: number;
@@ -3685,17 +3880,20 @@ export function getIndexHealth(
   model: string = DEFAULT_EMBED_MODEL,
 ): IndexHealthInfo {
   const needsEmbedding = getHashesNeedingEmbedding(db, undefined, model);
+  const s = indexScope(db, "documents") ?? NO_SCOPE;
   const totalDocs = (
     db
-      .prepare(`SELECT COUNT(*) as count FROM documents WHERE active = 1`)
-      .get() as { count: number }
+      .prepare(
+        `SELECT COUNT(*) as count FROM documents WHERE active = 1 ${s.sql}`,
+      )
+      .get(...s.params) as { count: number }
   ).count;
 
   const mostRecent = db
     .prepare(
-      `SELECT MAX(modified_at) as latest FROM documents WHERE active = 1`,
+      `SELECT MAX(modified_at) as latest FROM documents WHERE active = 1 ${s.sql}`,
     )
-    .get() as { latest: string | null };
+    .get(...s.params) as { latest: string | null };
   let daysStale: number | null = null;
   if (mostRecent?.latest) {
     const lastUpdate = new Date(mostRecent.latest);
@@ -3800,7 +3998,10 @@ export function deleteLLMCache(db: Database): number {
  * Returns the number of inactive documents deleted.
  */
 export function deleteInactiveDocuments(db: Database): number {
-  const result = db.prepare(`DELETE FROM documents WHERE active = 0`).run();
+  const s = indexScope(db, "documents") ?? NO_SCOPE;
+  const result = db
+    .prepare(`DELETE FROM documents WHERE active = 0 ${s.sql}`)
+    .run(...s.params);
   return result.changes;
 }
 
@@ -4065,21 +4266,26 @@ export function insertDocument(
   createdAt: string,
   modifiedAt: string,
 ): void {
+  // Postgres keys the row by (index_name, collection, path); SQLite by (collection, path).
+  const s = indexScope(db, "documents") ?? NO_SCOPE;
+  const idx = s.params.length ? "index_name, " : "";
   db.prepare(
     `
-    INSERT INTO documents (collection, path, title, hash, created_at, modified_at, active)
-    VALUES (?, ?, ?, ?, ?, ?, 1)
-    ON CONFLICT(collection, path) DO UPDATE SET
+    INSERT INTO documents (${idx}collection, path, title, hash, created_at, modified_at, active)
+    VALUES (${idx ? "?, " : ""}?, ?, ?, ?, ?, ?, 1)
+    ON CONFLICT(${idx}collection, path) DO UPDATE SET
       title = excluded.title,
       hash = excluded.hash,
       modified_at = excluded.modified_at,
       active = 1
   `,
-  ).run(collectionName, path, title, hash, createdAt, modifiedAt);
+  ).run(...s.params, collectionName, path, title, hash, createdAt, modifiedAt);
 
   const row = db
-    .prepare(`SELECT id FROM documents WHERE collection = ? AND path = ?`)
-    .get(collectionName, path) as { id: number } | undefined;
+    .prepare(
+      `SELECT id FROM documents WHERE collection = ? AND path = ? ${s.sql}`,
+    )
+    .get(collectionName, path, ...s.params) as { id: number } | undefined;
   if (row) rebuildDocumentFTS(db, row.id);
 }
 
@@ -4091,14 +4297,15 @@ export function findActiveDocument(
   collectionName: string,
   path: string,
 ): { id: number; hash: string; title: string; modified_at: string } | null {
+  const s = indexScope(db, "documents") ?? NO_SCOPE;
   const row = db
     .prepare(
       `
     SELECT id, hash, title, modified_at FROM documents
-    WHERE collection = ? AND path = ? AND active = 1
+    WHERE collection = ? AND path = ? AND active = 1 ${s.sql}
   `,
     )
-    .get(collectionName, path) as
+    .get(collectionName, path, ...s.params) as
     | { id: number; hash: string; title: string; modified_at: string }
     | undefined;
   return row ?? null;
@@ -4125,12 +4332,13 @@ export function findOrMigrateLegacyDocument(
   // COLLATE NOCASE is SQLite-only; Postgres ships no such collation and errors
   // out rather than degrading, so it gets LOWER() on both sides instead. Both
   // spellings are case-insensitive equality over the stored path.
+  const s = indexScope(db, "documents") ?? NO_SCOPE;
   const legacyCase = db
     .prepare(
       isPostgresDb(db)
         ? `
     SELECT id, hash, title, modified_at FROM documents
-    WHERE collection = ? AND LOWER(path) = LOWER(?) AND active = 1
+    WHERE collection = ? AND LOWER(path) = LOWER(?) AND active = 1 ${s.sql}
     ORDER BY id
     LIMIT 1
   `
@@ -4141,7 +4349,7 @@ export function findOrMigrateLegacyDocument(
     LIMIT 1
   `,
     )
-    .get(collectionName, path) as
+    .get(collectionName, path, ...s.params) as
     | { id: number; hash: string; title: string; modified_at: string }
     | undefined;
 
@@ -4159,12 +4367,12 @@ export function findOrMigrateLegacyDocument(
         .prepare(
           `
         SELECT id, hash, title, modified_at FROM documents
-        WHERE collection = ? AND path = ? AND active = 1
+        WHERE collection = ? AND path = ? AND active = 1 ${s.sql}
         ORDER BY id
         LIMIT 1
       `,
         )
-        .get(collectionName, handleized) as
+        .get(collectionName, handleized, ...s.params) as
         | { id: number; hash: string; title: string; modified_at: string }
         | undefined;
     }
@@ -4188,7 +4396,8 @@ export function findOrMigrateLegacyDocument(
           ? `UPDATE documents SET path = ? WHERE id = ? AND active = 1
              AND NOT EXISTS (
                SELECT 1 FROM documents existing
-               WHERE existing.collection = (SELECT collection FROM documents WHERE id = ?)
+               WHERE (existing.index_name, existing.collection) =
+                     (SELECT index_name, collection FROM documents WHERE id = ?)
                  AND existing.path = ?
                  AND existing.id <> ?
              )`
@@ -4252,9 +4461,10 @@ export function deactivateDocument(
   collectionName: string,
   path: string,
 ): void {
+  const s = indexScope(db, "documents") ?? NO_SCOPE;
   db.prepare(
-    `UPDATE documents SET active = 0 WHERE collection = ? AND path = ? AND active = 1`,
-  ).run(collectionName, path);
+    `UPDATE documents SET active = 0 WHERE collection = ? AND path = ? AND active = 1 ${s.sql}`,
+  ).run(collectionName, path, ...s.params);
 }
 
 /**
@@ -4264,13 +4474,14 @@ export function getActiveDocumentPaths(
   db: Database,
   collectionName: string,
 ): string[] {
+  const s = indexScope(db, "documents") ?? NO_SCOPE;
   const rows = db
     .prepare(
       `
-    SELECT path FROM documents WHERE collection = ? AND active = 1
+    SELECT path FROM documents WHERE collection = ? AND active = 1 ${s.sql}
   `,
     )
-    .all(collectionName) as { path: string }[];
+    .all(collectionName, ...s.params) as { path: string }[];
   return rows.map((r) => r.path);
 }
 
@@ -4535,16 +4746,20 @@ export function findDocumentByDocid(
   if (shortHash.length < 1) return null;
 
   // Look up documents where hash starts with the short hash
+  const s = indexScope(db, "d") ?? NO_SCOPE;
   const doc = db
     .prepare(
       `
     SELECT 'qmd://' || d.collection || '/' || d.path as filepath, d.hash
     FROM documents d
-    WHERE d.hash LIKE ? AND d.active = 1
+    WHERE d.hash LIKE ? AND d.active = 1 ${s.sql}
     LIMIT 1
   `,
     )
-    .get(`${shortHash}%`) as { filepath: string; hash: string } | null;
+    .get(`${shortHash}%`, ...s.params) as {
+    filepath: string;
+    hash: string;
+  } | null;
 
   return doc;
 }
@@ -4554,16 +4769,18 @@ export function findSimilarFiles(
   query: string,
   maxDistance: number = 3,
   limit: number = 5,
+  indexName?: string,
 ): string[] {
+  const s = indexScope(db, "d", indexName) ?? NO_SCOPE;
   const allFiles = db
     .prepare(
       `
     SELECT d.path
     FROM documents d
-    WHERE d.active = 1
+    WHERE d.active = 1 ${s.sql}
   `,
     )
-    .all() as { path: string }[];
+    .all(...s.params) as { path: string }[];
   const queryLower = query.toLowerCase();
   const scored = allFiles
     .map((f) => ({
@@ -4580,6 +4797,7 @@ export function matchFilesByGlob(
   db: Database,
   pattern: string,
 ): { filepath: string; displayPath: string; bodyLength: number }[] {
+  const s = indexScope(db, "d") ?? NO_SCOPE;
   const allFiles = db
     .prepare(
       `
@@ -4590,10 +4808,10 @@ export function matchFilesByGlob(
       d.collection
     FROM documents d
     JOIN content ON content.hash = d.hash
-    WHERE d.active = 1
+    WHERE d.active = 1 ${s.sql}
   `,
     )
-    .all() as {
+    .all(...s.params) as {
     virtual_path: string;
     body_length: number;
     path: string;
@@ -4689,25 +4907,36 @@ export function getContextForPath(
 const CONTEXT_LOOKUP_TTL_MS = 2_000;
 const contextLookups = new WeakMap<
   Database,
-  {
-    at: number;
-    collections: NamedCollection[];
-    globalContext: string | undefined;
-  }
+  Map<
+    string,
+    {
+      at: number;
+      collections: NamedCollection[];
+      globalContext: string | undefined;
+    }
+  >
 >();
-function contextLookup(db: Database): {
+function contextLookup(
+  db: Database,
+  indexName: string,
+): {
   collections: NamedCollection[];
   globalContext: string | undefined;
 } {
   const now = Date.now();
-  const held = contextLookups.get(db);
+  let perIndex = contextLookups.get(db);
+  if (!perIndex) {
+    perIndex = new Map();
+    contextLookups.set(db, perIndex);
+  }
+  const held = perIndex.get(indexName);
   if (held && now - held.at < CONTEXT_LOOKUP_TTL_MS) return held;
   const fresh = {
     at: now,
-    collections: getStoreCollections(db),
-    globalContext: getStoreGlobalContext(db),
+    collections: getStoreCollections(db, indexName),
+    globalContext: getStoreGlobalContext(db, indexName),
   };
-  contextLookups.set(db, fresh);
+  perIndex.set(indexName, fresh);
   return fresh;
 }
 
@@ -4725,16 +4954,20 @@ export function getContextForFile(
   // Handle undefined or null filepath
   if (!filepath) return null;
 
+  // A `?index=` hit takes its context from that index's registry.
+  const parsedVirtual = filepath.startsWith("qmd://")
+    ? parseVirtualPath(filepath)
+    : null;
+  const indexName =
+    (isPostgresDb(db) && parsedVirtual?.indexName) || getDbIndex(db);
+
   // Get all collections from DB
-  const { collections, globalContext } = contextLookup(db);
+  const { collections, globalContext } = contextLookup(db, indexName);
 
   // Parse virtual path format: qmd://collection/path
   let collectionName: string | null = null;
   let relativePath: string | null = null;
 
-  const parsedVirtual = filepath.startsWith("qmd://")
-    ? parseVirtualPath(filepath)
-    : null;
   if (parsedVirtual) {
     collectionName = parsedVirtual.collectionName;
     relativePath = parsedVirtual.path;
@@ -4762,16 +4995,17 @@ export function getContextForFile(
   if (!coll) return null;
 
   // Verify this document exists in the database
+  const s = indexScope(db, "d", indexName) ?? NO_SCOPE;
   const doc = db
     .prepare(
       `
     SELECT d.path
     FROM documents d
-    WHERE d.collection = ? AND d.path = ? AND d.active = 1
+    WHERE d.collection = ? AND d.path = ? AND d.active = 1 ${s.sql}
     LIMIT 1
   `,
     )
-    .get(collectionName, relativePath) as { path: string } | null;
+    .get(collectionName, relativePath, ...s.params) as { path: string } | null;
 
   if (!doc) return null;
 
@@ -4843,6 +5077,7 @@ export function listCollections(db: Database): {
   includeByDefault: boolean;
 }[] {
   const collections = getStoreCollections(db);
+  const s = indexScope(db, "d") ?? NO_SCOPE;
 
   // Get document counts from database for each collection
   const result = collections.map((coll) => {
@@ -4854,10 +5089,10 @@ export function listCollections(db: Database): {
         SUM(CASE WHEN d.active = 1 THEN 1 ELSE 0 END) as active_count,
         MAX(d.modified_at) as last_modified
       FROM documents d
-      WHERE d.collection = ?
+      WHERE d.collection = ? ${s.sql}
     `,
       )
-      .get(coll.name) as {
+      .get(coll.name, ...s.params) as {
       doc_count: number;
       active_count: number;
       last_modified: string | null;
@@ -4886,19 +5121,24 @@ export function removeCollection(
   collectionName: string,
 ): { deletedDocs: number; cleanedHashes: number } {
   // Delete documents from database
+  const s = indexScope(db, "documents") ?? NO_SCOPE;
   const docResult = db
-    .prepare(`DELETE FROM documents WHERE collection = ?`)
-    .run(collectionName);
+    .prepare(`DELETE FROM documents WHERE collection = ? ${s.sql}`)
+    .run(collectionName, ...s.params);
 
-  // Clean up orphaned content hashes
-  const cleanupResult = db
-    .prepare(
-      `
+  // Clean up orphaned content hashes. On the shared Postgres store another
+  // index's inactive document may still hold a hash, and content cascades to
+  // documents, so only a hash no document of any index references goes.
+  const cleanupResult = isPostgresDb(db)
+    ? { changes: cleanupOrphanedContent(db) }
+    : db
+        .prepare(
+          `
     DELETE FROM content
     WHERE hash NOT IN (SELECT DISTINCT hash FROM documents WHERE active = 1)
   `,
-    )
-    .run();
+        )
+        .run();
 
   // Remove from store_collections
   deleteStoreCollection(db, collectionName);
@@ -4919,10 +5159,10 @@ export function renameCollection(
   newName: string,
 ): void {
   // Update all documents with the new collection name in database
-  db.prepare(`UPDATE documents SET collection = ? WHERE collection = ?`).run(
-    newName,
-    oldName,
-  );
+  const s = indexScope(db, "documents") ?? NO_SCOPE;
+  db.prepare(
+    `UPDATE documents SET collection = ? WHERE collection = ? ${s.sql}`,
+  ).run(newName, oldName, ...s.params);
 
   // Rename in store_collections
   renameStoreCollection(db, oldName, newName);
@@ -5037,6 +5277,7 @@ export function getCollectionsWithoutContext(
 ): { name: string; pwd: string; doc_count: number }[] {
   // Get all collections from DB
   const allCollections = getStoreCollections(db);
+  const s = indexScope(db, "d") ?? NO_SCOPE;
 
   // Filter to those without context
   const collectionsWithoutContext: {
@@ -5054,10 +5295,10 @@ export function getCollectionsWithoutContext(
           `
         SELECT COUNT(d.id) as doc_count
         FROM documents d
-        WHERE d.collection = ? AND d.active = 1
+        WHERE d.collection = ? AND d.active = 1 ${s.sql}
       `,
         )
-        .get(coll.name) as { doc_count: number } | null;
+        .get(coll.name, ...s.params) as { doc_count: number } | null;
 
       collectionsWithoutContext.push({
         name: coll.name,
@@ -5079,14 +5320,15 @@ export function getTopLevelPathsWithoutContext(
   collectionName: string,
 ): string[] {
   // Get all paths in the collection from database
+  const s = indexScope(db, "documents") ?? NO_SCOPE;
   const paths = db
     .prepare(
       `
     SELECT DISTINCT path FROM documents
-    WHERE collection = ? AND active = 1
+    WHERE collection = ? AND active = 1 ${s.sql}
   `,
     )
-    .all(collectionName) as { path: string }[];
+    .all(collectionName, ...s.params) as { path: string }[];
 
   // Get existing contexts for this collection from DB
   const dbColl = getStoreCollection(db, collectionName);
@@ -5434,6 +5676,7 @@ export function searchFTS(
   // The pipelines recompute context for the rows they return, so they skip it
   // here: several round trips per row on Postgres (dev#565).
   withContext: boolean = true,
+  indexes?: SearchIndexes,
 ): SearchResult[] {
   if (isPostgresDb(db)) {
     const tsQuery = buildPgTsQuery(query);
@@ -5449,6 +5692,7 @@ export function searchFTS(
         d.title,
         content.doc as body,
         d.hash,
+        d.index_name,
         ts_rank_cd(content.tsv, q.tsq) as bm25_score
       FROM q
       JOIN documents d ON d.active = 1
@@ -5472,6 +5716,12 @@ export function searchFTS(
       params.push(...pathFilter.params);
     }
 
+    const indexFilter = searchIndexFilter(db, "d.index_name", indexes);
+    if (indexFilter) {
+      sql += ` AND ${indexFilter.sql}`;
+      params.push(...indexFilter.params);
+    }
+
     sql += ` ORDER BY bm25_score DESC LIMIT ?`;
     params.push(limit);
 
@@ -5483,6 +5733,7 @@ export function searchFTS(
       title: string;
       body: string;
       hash: string;
+      index_name: string;
       bm25_score: number;
     }[];
 
@@ -5491,8 +5742,9 @@ export function searchFTS(
         row.filepath.split("//")[1]?.split("/")[0] || "";
       const rawScore = Number(row.bm25_score);
       const score = rawScore > 0 ? rawScore / (1 + rawScore) : 0;
+      const filepath = tagForeignIndex(db, row.filepath, row.index_name);
       return {
-        filepath: row.filepath,
+        filepath,
         displayPath: row.display_path,
         title: row.title,
         hash: row.hash,
@@ -5501,7 +5753,7 @@ export function searchFTS(
         modifiedAt: "",
         bodyLength: row.body.length,
         body: row.body,
-        context: withContext ? getContextForFile(db, row.filepath) : null,
+        context: withContext ? getContextForFile(db, filepath) : null,
         score,
         source: "fts" as const,
       };
@@ -5608,6 +5860,7 @@ type PgVecRow = {
   display_path: string;
   title: string;
   distance: number;
+  index_name?: string;
 };
 
 /**
@@ -5625,7 +5878,12 @@ function dedupePgVecRows(
   withContext: boolean,
 ): SearchResult[] {
   const seen = new Map<string, { row: PgVecRow; bestDist: number }>();
-  for (const row of rows) {
+  for (const raw of rows) {
+    // Tag before keying: the same collection/path in two indexes are two hits.
+    const row = {
+      ...raw,
+      filepath: tagForeignIndex(db, raw.filepath, raw.index_name),
+    };
     const distance = Number(row.distance);
     const existing = seen.get(row.filepath);
     if (!existing || distance < existing.bestDist) {
@@ -5684,6 +5942,7 @@ export async function searchVec(
   precomputedEmbedding?: number[],
   pathPrefixes?: string[],
   withContext: boolean = true, // see searchFTS
+  indexes?: SearchIndexes,
 ): Promise<SearchResult[]> {
   if (!hasVectorIndex(db)) return [];
   const collectionFilter = buildCollectionFilterClause(
@@ -5708,7 +5967,21 @@ export async function searchVec(
 
   if (isPostgresDb(db)) {
     const pgPathFilter = buildPathFilterClause("d.path", pathPrefixes);
-    const narrowed = Boolean(collectionFilter) || Boolean(pgPathFilter);
+    const indexFilter = searchIndexFilter(db, "d.index_name", indexes);
+    // Collection and --search-index narrow the same way: applied after the
+    // HNSW scan, never through the unfiltered shortcut (a small index would
+    // get an under-filled page from a big index's neighbours).
+    const postFilters = [collectionFilter, indexFilter].filter(
+      (f): f is { sql: string; params: string[] } => f !== null,
+    );
+    const postFilter =
+      postFilters.length > 0
+        ? {
+            sql: postFilters.map((f) => f.sql).join(" AND "),
+            params: postFilters.flatMap((f) => f.params),
+          }
+        : null;
+    const narrowed = Boolean(postFilter) || Boolean(pgPathFilter);
 
     // THE UNFILTERED PATH TAKES ITS NEIGHBOURS FROM THE HNSW INDEX FIRST.
     //
@@ -5757,9 +6030,10 @@ export async function searchVec(
     // the HNSW scan, over-fetching and doubling k until the page fills; a small
     // collection that cannot fill it from k=800 falls through to the exact arm,
     // which is cheap for a small collection. A path prefix still goes exact:
-    // that arm is fast and exact over `idx_documents_path`.
-    const collectionOnly = Boolean(collectionFilter) && !pgPathFilter;
-    if (!narrowed || collectionOnly) {
+    // that arm is fast and exact over `idx_documents_path`. A --search-index
+    // filter rides the same loop as a collection.
+    const postFilterOnly = Boolean(postFilter) && !pgPathFilter;
+    if (!narrowed || postFilterOnly) {
       // The over-fetch feeds two separate reductions: chunks collapse to
       // documents, and inactive documents drop out. `limit * 3` is the existing
       // budget for the first; measured on the live index a k of 300 returned
@@ -5769,7 +6043,7 @@ export async function searchVec(
       // A collection post-filter discards the other collections' neighbours, so
       // it starts wider: at k=100 the tail of a 10-row page kept 6 of the exact
       // top 10 on one of three live probes (2026-09-29). ef_search follows k.
-      const firstK = Math.max(limit * 3, collectionFilter ? 300 : 100);
+      const firstK = Math.max(limit * 3, postFilter ? 300 : 100);
 
       const knnSql = `
         WITH knn AS (
@@ -5789,10 +6063,11 @@ export async function searchVec(
           'qmd://' || d.collection || '/' || d.path as filepath,
           d.collection || '/' || d.path as display_path,
           d.title,
-          knn.distance
+          knn.distance,
+          d.index_name
         FROM knn
         JOIN content_vectors cv ON cv.hash = knn.hash AND cv.seq = knn.seq
-        JOIN documents d ON d.hash = cv.hash AND d.active = 1${collectionFilter ? ` AND ${collectionFilter.sql}` : ""}
+        JOIN documents d ON d.hash = cv.hash AND d.active = 1${postFilter ? ` AND ${postFilter.sql}` : ""}
         ORDER BY knn.distance ASC
       `;
 
@@ -5814,14 +6089,14 @@ export async function searchVec(
           embeddingParam,
           k,
         ];
-        if (collectionFilter) params.push(...collectionFilter.params);
+        if (postFilter) params.push(...postFilter.params);
         return db.transaction(() => {
           db.prepare(`SET LOCAL hnsw.ef_search = ${efSearch}`).run();
           return db.prepare(knnSql).all(...params) as PgVecRow[];
         })() as unknown as PgVecRow[];
       };
 
-      if (!collectionFilter) {
+      if (!postFilter) {
         return dedupePgVecRows(db, knnRows(firstK), limit, withContext);
       }
       for (let k = firstK; k <= 800; k *= 2) {
@@ -5842,7 +6117,8 @@ export async function searchVec(
         'qmd://' || d.collection || '/' || d.path as filepath,
         d.collection || '/' || d.path as display_path,
         d.title,
-        (v.embedding <=> query_vec.embedding) as distance
+        (v.embedding <=> query_vec.embedding) as distance,
+        d.index_name
       FROM query_vec
       JOIN vectors v ON TRUE
       JOIN content_vectors cv ON cv.hash || '_' || cv.seq = v.hash_seq
@@ -5863,6 +6139,10 @@ export async function searchVec(
     if (pathFilter) {
       conjuncts.push(pathFilter.sql);
       params.push(...pathFilter.params);
+    }
+    if (indexFilter) {
+      conjuncts.push(indexFilter.sql);
+      params.push(...indexFilter.params);
     }
     if (conjuncts.length > 0) {
       sql += ` WHERE ${conjuncts.join(" AND ")}`;
@@ -6045,6 +6325,7 @@ export function getHashesForEmbedding(
 ): { hash: string; body: string; path: string }[] {
   const fingerprint = getEmbeddingFingerprint(model);
   if (isPostgresDb(db)) {
+    const scope = indexScope(db, "d")!;
     return db
       .prepare(
         `
@@ -6059,10 +6340,11 @@ export function getHashesForEmbedding(
       ) v ON d.hash = v.hash
       WHERE d.active = 1
         AND (v.hash IS NULL OR v.chunk_count < v.expected_chunks)
+        ${scope.sql}
       GROUP BY d.hash
     `,
       )
-      .all(model, fingerprint) as {
+      .all(model, fingerprint, ...scope.params) as {
       hash: string;
       body: string;
       path: string;
@@ -6101,7 +6383,8 @@ export function getHashesForEmbedding(
  *
  * When `collection` is omitted the entire content_vectors table is emptied and
  * the vectors_vec virtual table is dropped (it is recreated with the right
- * dimensions on the next embed run).
+ * dimensions on the next embed run). On Postgres the tables are shared by
+ * every index, so only this index's exclusive vectors are removed.
  *
  * When `collection` is provided, only vectors whose hash is referenced
  * exclusively by active documents in that collection are removed. Hashes
@@ -6113,13 +6396,54 @@ export function getHashesForEmbedding(
  * next embed can recreate the table with the current dimensions.
  */
 export function clearAllEmbeddings(db: Database, collection?: string): void {
+  if (isPostgresDb(db)) {
+    // The database is shared by every index: clear only vectors whose hash
+    // this index (or its collection) references and no other owner does, and
+    // never drop the shared `vectors` table.
+    const owner = collection
+      ? `d.collection = ? AND d.index_name = ?`
+      : `d.index_name = ?`;
+    const otherOwner = collection
+      ? `(d2.index_name, d2.collection) <> (d.index_name, d.collection)`
+      : `d2.index_name <> d.index_name`;
+    const params = collection ? [collection, getDbIndex(db)] : [getDbIndex(db)];
+    // Any reference from another owner protects a hash, inactive included: an
+    // inactive document is reactivated without re-embedding.
+    const pgExclusiveHashes = `
+      SELECT DISTINCT d.hash
+      FROM documents d
+      WHERE ${owner} AND d.active = 1
+        AND NOT EXISTS (
+          SELECT 1 FROM documents d2
+          WHERE d2.hash = d.hash
+            AND ${otherOwner}
+        )
+    `;
+    // One statement: both deletes see the same victim set (one snapshot), so
+    // a reference added in between cannot split vectors from content_vectors.
+    // No sqlite_master probe here: on Postgres the vector table is `vectors`
+    // and always exists.
+    db.prepare(
+      `
+      WITH victims AS (${pgExclusiveHashes}),
+      dropped_vectors AS (
+        DELETE FROM vectors
+        WHERE hash_seq IN (
+          SELECT cv.hash || '_' || cv.seq
+          FROM content_vectors cv
+          WHERE cv.hash IN (SELECT hash FROM victims)
+        )
+      )
+      DELETE FROM content_vectors
+      WHERE hash IN (SELECT hash FROM victims)
+    `,
+    ).run(...params);
+    return;
+  }
+
   if (!collection) {
     db.exec(`DELETE FROM content_vectors`);
-    db.exec(
-      isPostgresDb(db)
-        ? `DROP TABLE IF EXISTS vectors`
-        : `DROP TABLE IF EXISTS vectors_vec`,
-    );
+    db.exec(`DROP TABLE IF EXISTS vectors_vec`);
     return;
   }
 
@@ -6134,31 +6458,6 @@ export function clearAllEmbeddings(db: Database, collection?: string): void {
           AND d2.collection != d.collection
       )
   `;
-
-  if (isPostgresDb(db)) {
-    // No sqlite_master probe here: on Postgres the vector table is `vectors`
-    // and always exists. Delete the vectors first, then the content_vectors
-    // rows that identify them — the reverse order would drop the hashes the
-    // hash_seq lookup needs.
-    db.prepare(
-      `
-      DELETE FROM vectors
-      WHERE hash_seq IN (
-        SELECT cv.hash || '_' || cv.seq
-        FROM content_vectors cv
-        WHERE cv.hash IN (${exclusiveHashesQuery})
-      )
-    `,
-    ).run(collection);
-
-    db.prepare(
-      `
-      DELETE FROM content_vectors
-      WHERE hash IN (${exclusiveHashesQuery})
-    `,
-    ).run(collection);
-    return;
-  }
 
   const vecTableExists = db
     .prepare(
@@ -6777,6 +7076,11 @@ export function findDocument(
     filepath = homedir() + filepath.slice(1);
   }
 
+  // A `?index=` path opens that index's document; everything else the caller's.
+  const target = splitIndexTag(db, filepath);
+  filepath = target.path;
+  const s = indexScope(db, "d", target.indexName) ?? NO_SCOPE;
+
   const bodyCol = options.includeBody ? `, content.doc as body` : ``;
 
   // Build computed columns
@@ -6799,10 +7103,10 @@ export function findDocument(
     SELECT ${selectCols}
     FROM documents d
     JOIN content ON content.hash = d.hash
-    WHERE 'qmd://' || d.collection || '/' || d.path = ? AND d.active = 1
+    WHERE 'qmd://' || d.collection || '/' || d.path = ? AND d.active = 1 ${s.sql}
   `,
     )
-    .get(filepath) as DbDocRow | null;
+    .get(filepath, ...s.params) as DbDocRow | null;
 
   // Try fuzzy match by virtual path
   if (!doc) {
@@ -6812,11 +7116,11 @@ export function findDocument(
       SELECT ${selectCols}
       FROM documents d
       JOIN content ON content.hash = d.hash
-      WHERE 'qmd://' || d.collection || '/' || d.path LIKE ? AND d.active = 1
+      WHERE 'qmd://' || d.collection || '/' || d.path LIKE ? AND d.active = 1 ${s.sql}
       LIMIT 1
     `,
       )
-      .get(`%${filepath}`) as DbDocRow | null;
+      .get(`%${filepath}`, ...s.params) as DbDocRow | null;
   }
 
   // Try to match by absolute path (requires looking up collection paths from DB)
@@ -6841,10 +7145,10 @@ export function findDocument(
           SELECT ${selectCols}
           FROM documents d
           JOIN content ON content.hash = d.hash
-          WHERE d.collection = ? AND d.path = ? AND d.active = 1
+          WHERE d.collection = ? AND d.path = ? AND d.active = 1 ${s.sql}
         `,
           )
-          .get(coll.name, relativePath) as DbDocRow | null;
+          .get(coll.name, relativePath, ...s.params) as DbDocRow | null;
         if (doc) break;
       }
     }
@@ -6854,13 +7158,16 @@ export function findDocument(
     const ignored = getIgnoredLookupMatch(db, filepath);
     if (ignored) return ignored;
 
-    const similar = findSimilarFiles(db, filepath, 5, 5);
+    const similar = findSimilarFiles(db, filepath, 5, 5, target.indexName);
     return { error: "not_found", query: filename, similarFiles: similar };
   }
 
   // Get context using virtual path
-  const virtualPath =
-    doc.virtual_path || `qmd://${doc.collection}/${doc.display_path}`;
+  const virtualPath = tagForeignIndex(
+    db,
+    doc.virtual_path || `qmd://${doc.collection}/${doc.display_path}`,
+    target.indexName,
+  );
   const context = getContextForFile(db, virtualPath);
 
   return {
@@ -6887,7 +7194,8 @@ export function getDocumentBody(
   fromLine?: number,
   maxLines?: number,
 ): string | null {
-  const filepath = doc.filepath;
+  const { path: filepath, indexName } = splitIndexTag(db, doc.filepath);
+  const s = indexScope(db, "d", indexName) ?? NO_SCOPE;
 
   // Try to resolve document by filepath (absolute or virtual)
   let row: { body: string } | null = null;
@@ -6900,10 +7208,10 @@ export function getDocumentBody(
       SELECT content.doc as body
       FROM documents d
       JOIN content ON content.hash = d.hash
-      WHERE 'qmd://' || d.collection || '/' || d.path = ? AND d.active = 1
+      WHERE 'qmd://' || d.collection || '/' || d.path = ? AND d.active = 1 ${s.sql}
     `,
       )
-      .get(filepath) as { body: string } | null;
+      .get(filepath, ...s.params) as { body: string } | null;
   }
 
   // Try absolute path by looking up in DB store_collections
@@ -6918,10 +7226,10 @@ export function getDocumentBody(
           SELECT content.doc as body
           FROM documents d
           JOIN content ON content.hash = d.hash
-          WHERE d.collection = ? AND d.path = ? AND d.active = 1
+          WHERE d.collection = ? AND d.path = ? AND d.active = 1 ${s.sql}
         `,
           )
-          .get(coll.name, relativePath) as { body: string } | null;
+          .get(coll.name, relativePath, ...s.params) as { body: string } | null;
         if (row) break;
       }
     }
@@ -6956,6 +7264,7 @@ export function findDocuments(
     !pattern.includes("{");
   const errors: string[] = [];
   const maxBytes = options.maxBytes ?? DEFAULT_MULTI_GET_MAX_BYTES;
+  const s = indexScope(db, "d") ?? NO_SCOPE;
 
   const bodyCol = options.includeBody ? `, content.doc as body` : ``;
   const selectCols = `
@@ -6984,10 +7293,10 @@ export function findDocuments(
         SELECT ${selectCols}
         FROM documents d
         JOIN content ON content.hash = d.hash
-        WHERE 'qmd://' || d.collection || '/' || d.path = ? AND d.active = 1
+        WHERE 'qmd://' || d.collection || '/' || d.path = ? AND d.active = 1 ${s.sql}
       `,
         )
-        .get(name) as DbDocRow | null;
+        .get(name, ...s.params) as DbDocRow | null;
       if (!doc) {
         doc = db
           .prepare(
@@ -6995,11 +7304,11 @@ export function findDocuments(
           SELECT ${selectCols}
           FROM documents d
           JOIN content ON content.hash = d.hash
-          WHERE 'qmd://' || d.collection || '/' || d.path LIKE ? AND d.active = 1
+          WHERE 'qmd://' || d.collection || '/' || d.path LIKE ? AND d.active = 1 ${s.sql}
           LIMIT 1
         `,
           )
-          .get(`%${name}`) as DbDocRow | null;
+          .get(`%${name}`, ...s.params) as DbDocRow | null;
       }
       if (doc) {
         fileRows.push(doc);
@@ -7027,10 +7336,10 @@ export function findDocuments(
       SELECT ${selectCols}
       FROM documents d
       JOIN content ON content.hash = d.hash
-      WHERE 'qmd://' || d.collection || '/' || d.path IN (${placeholders}) AND d.active = 1
+      WHERE 'qmd://' || d.collection || '/' || d.path IN (${placeholders}) AND d.active = 1 ${s.sql}
     `,
       )
-      .all(...virtualPaths) as DbDocRow[];
+      .all(...virtualPaths, ...s.params) as DbDocRow[];
   }
 
   const results: MultiGetResult[] = [];
@@ -7081,6 +7390,7 @@ export function getStatus(
   model: string = DEFAULT_EMBED_MODEL,
 ): IndexStatus {
   // DB is source of truth for collections — config provides supplementary metadata
+  const s = indexScope(db, "documents") ?? NO_SCOPE;
   const dbCollections = db
     .prepare(
       `
@@ -7089,11 +7399,11 @@ export function getStatus(
       COUNT(*) as active_count,
       MAX(modified_at) as last_doc_update
     FROM documents
-    WHERE active = 1
+    WHERE active = 1 ${s.sql}
     GROUP BY collection
   `,
     )
-    .all() as {
+    .all(...s.params) as {
     name: string;
     active_count: number;
     last_doc_update: string | null;
@@ -7127,8 +7437,8 @@ export function getStatus(
 
   const totalDocs = (
     db
-      .prepare(`SELECT COUNT(*) as c FROM documents WHERE active = 1`)
-      .get() as { c: number }
+      .prepare(`SELECT COUNT(*) as c FROM documents WHERE active = 1 ${s.sql}`)
+      .get(...s.params) as { c: number }
   ).c;
   const needsEmbedding = getHashesNeedingEmbedding(db, undefined, model);
   const hasVectors = hasVectorIndex(db);
@@ -7415,6 +7725,8 @@ export interface HybridQueryOptions {
   skipRerank?: boolean; // skip LLM reranking, use only RRF scores
   chunkStrategy?: ChunkStrategy;
   hooks?: SearchHooks;
+  /** Indexes to read (Postgres); default every index, see SEARCH_ALL_INDEXES_BY_DEFAULT. */
+  indexes?: SearchIndexes;
 }
 
 export interface HybridQueryResult {
@@ -7499,6 +7811,7 @@ export async function hybridQuery(
     collection,
     pathPrefixes,
     false,
+    options?.indexes,
   );
   const topScore = initialFts[0]?.score ?? 0;
   const secondScore = initialFts[1]?.score ?? 0;
@@ -7549,6 +7862,7 @@ export async function hybridQuery(
         collection,
         pathPrefixes,
         false,
+        options?.indexes,
       );
       if (ftsResults.length > 0) {
         for (const r of ftsResults) docidMap.set(r.filepath, r.docid);
@@ -7621,6 +7935,7 @@ export async function hybridQuery(
         embedding,
         pathPrefixes,
         false,
+        options?.indexes,
       );
       if (vecResults.length > 0) {
         for (const r of vecResults) docidMap.set(r.filepath, r.docid);
@@ -7866,6 +8181,8 @@ export interface VectorSearchOptions {
   /** false = search the original query only: no expansion LLM call, one embedding. Default true. */
   expand?: boolean;
   hooks?: Pick<SearchHooks, "onExpand">;
+  /** Indexes to read (Postgres); default every index, see SEARCH_ALL_INDEXES_BY_DEFAULT. */
+  indexes?: SearchIndexes;
 }
 
 export interface VectorSearchResult {
@@ -7924,6 +8241,7 @@ export async function vectorSearchQuery(
       undefined,
       pathPrefixes,
       false,
+      options?.indexes,
     );
     for (const r of vecResults) {
       const existing = allResults.get(r.filepath);
@@ -7971,6 +8289,8 @@ export interface StructuredSearchOptions {
   skipRerank?: boolean;
   chunkStrategy?: ChunkStrategy;
   hooks?: SearchHooks;
+  /** Indexes to read (Postgres); default every index, see SEARCH_ALL_INDEXES_BY_DEFAULT. */
+  indexes?: SearchIndexes;
 }
 
 /**
@@ -8048,6 +8368,7 @@ export async function structuredSearch(
           coll,
           pathPrefixes,
           false,
+          options?.indexes,
         );
         if (ftsResults.length > 0) {
           for (const r of ftsResults) docidMap.set(r.filepath, r.docid);
@@ -8114,6 +8435,7 @@ export async function structuredSearch(
             embedding,
             pathPrefixes,
             false,
+            options?.indexes,
           );
           if (vecResults.length > 0) {
             for (const r of vecResults) docidMap.set(r.filepath, r.docid);

@@ -184,6 +184,14 @@ function ensureConfigDir(): void {
  * - File-based: reads from YAML file (default ~/.config/qmd/index.yml)
  * Returns empty config if file doesn't exist
  */
+// Configs loadConfig returned because the file was absent at that read.
+const absentConfigs = new WeakSet<CollectionConfig>();
+
+/** True when `config` came from a loadConfig that found no file. */
+export function isAbsentConfig(config: CollectionConfig): boolean {
+  return absentConfigs.has(config);
+}
+
 export function loadConfig(): CollectionConfig {
   // SDK inline config mode
   if (configSource.type === "inline") {
@@ -193,7 +201,9 @@ export function loadConfig(): CollectionConfig {
   // File-based config (SDK custom path or default)
   const configPath = configSource.path || getConfigFilePath();
   if (!existsSync(configPath)) {
-    return { collections: {} };
+    const absent: CollectionConfig = { collections: {} };
+    absentConfigs.add(absent);
+    return absent;
   }
 
   try {

@@ -36,7 +36,7 @@ import {
   type IndexStatus,
 } from "../index.js";
 import { getConfigPath } from "../collections.js";
-import { enableProductionMode } from "../store.js";
+import { enableProductionMode, searchIndexCollectionNames } from "../store.js";
 
 // =============================================================================
 // Types for structured content
@@ -217,8 +217,11 @@ async function createMcpServer(store: QMDStore): Promise<McpServer> {
     { instructions: await buildInstructions(store) },
   );
 
-  // Pre-fetch default collection names for search tools
-  const defaultCollectionNames = await store.getDefaultCollectionNames();
+  // Pre-fetch default collection names for search tools: on Postgres those of
+  // every searched index (search reads all by default), else this index's.
+  const defaultCollectionNames =
+    searchIndexCollectionNames(store.internal.db) ??
+    (await store.getDefaultCollectionNames());
 
   // ---------------------------------------------------------------------------
   // Resource: qmd://{path} - read-only access to documents by path
@@ -389,6 +392,12 @@ Intent-aware lex (C++ performance, not sports):
           .array(z.string())
           .optional()
           .describe("Filter to collections (OR match)"),
+        indexes: z
+          .array(z.string())
+          .optional()
+          .describe(
+            "Postgres: index names to read (default: every index). A hit from another index carries ?index=<name>.",
+          ),
         pathPrefixes: z
           .array(z.string())
           .optional()
@@ -417,6 +426,7 @@ Intent-aware lex (C++ performance, not sports):
       minScore,
       candidateLimit,
       collections,
+      indexes,
       pathPrefixes,
       intent,
       rerank,
@@ -446,7 +456,12 @@ Intent-aware lex (C++ performance, not sports):
       }
 
       // Use default collections if none specified
-      const effectiveCollections = collections ?? defaultCollectionNames;
+      const effectiveCollections =
+        collections ??
+        (indexes
+          ? (searchIndexCollectionNames(store.internal.db, indexes) ??
+            defaultCollectionNames)
+          : defaultCollectionNames);
 
       // Plain `query` is auto-expanded by the SDK (expand → fuse → rerank);
       // `searches` runs the caller's typed sub-queries directly.
@@ -465,6 +480,7 @@ Intent-aware lex (C++ performance, not sports):
           effectiveCollections.length > 0 ? effectiveCollections : undefined,
         pathPrefixes:
           pathPrefixes && pathPrefixes.length > 0 ? pathPrefixes : undefined,
+        indexes,
         limit,
         minScore,
         candidateLimit,
@@ -760,6 +776,8 @@ Intent-aware lex (C++ performance, not sports):
 
 export type McpStartupOptions = {
   dbPath?: string;
+  /** The --index name; scopes this server's rows in a shared Postgres database. */
+  indexName?: string;
 };
 
 export async function startMcpServer(
@@ -774,6 +792,7 @@ export async function startMcpServer(
   const configPath = getConfigPath();
   const store = await createStore({
     dbPath: options.dbPath ?? getDefaultDbPath(),
+    indexName: options.indexName,
     ...(existsSync(configPath) ? { configPath } : {}),
   });
   const server = await createMcpServer(store);
@@ -808,11 +827,14 @@ export async function startMcpHttpServer(
   const configPath = getConfigPath();
   const store = await createStore({
     dbPath: options.dbPath ?? getDefaultDbPath(),
+    indexName: options.indexName,
     ...(existsSync(configPath) ? { configPath } : {}),
   });
 
-  // Pre-fetch default collection names for REST endpoint
-  const defaultCollectionNames = await store.getDefaultCollectionNames();
+  // Pre-fetch default collection names for REST endpoint (see createMcpServer)
+  const defaultCollectionNames =
+    searchIndexCollectionNames(store.internal.db) ??
+    (await store.getDefaultCollectionNames());
 
   // Session map: each client gets its own McpServer + Transport pair (MCP spec requirement).
   // The store is shared — it's stateless SQLite, safe for concurrent access.
