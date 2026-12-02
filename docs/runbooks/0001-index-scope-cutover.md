@@ -10,8 +10,10 @@ session that owns `~/node_modules/@tobilu/qmd`.
 What changes: `migrations/postgres/0001-index-scope.sql` adds `index_name` to
 `documents`, `store_collections` and `store_config` and re-keys them; the new
 qmd build (this branch) requires it. No row is deleted except
-`store_config.config_hash`. Measured on a copy: migration 1.8 s, backout
-0.14 s, full restore about 4 min.
+`store_config.config_hash`. Measured on a copy (build C re-rehearsal, r3):
+migration 1.75-2.34 s, backout 0.27 s, Rollback A 59.7 s with the smoke test (r4), Rollback B in
+place 7.9 min at 4 GB `maintenance_work_mem` with 2 workers (5 min with 4
+workers as postgres); live at 1 GB is not measured and will be slower.
 
 ## 0. Setup (one shell, used by every step)
 
@@ -47,16 +49,40 @@ including the `vectors.embedding` payloads, `content.doc` and `tsv`, and every
 per collection, `<table>.idx|` per `index_name` (`(none)` before the
 migration), `store_config.config_hash|` per index, and `<table>.outside|` for
 the `content`, `content_vectors` and `vectors` rows referenced by a document
-outside collection `Development` (psql `-v scope=` changes it). It hashes
-every vector, so one run takes longer than a count; measure it in the
-re-rehearsal.
+outside collection `Development` (`snap <file> -v scope=<collection>` changes it).
+`snap` leaves no file when psql fails, and every gate that compares filtered
+snapshots first runs `both`, so a failed snapshot can never print a GO token.
+It hashes every vector: one run took 34-36 s on the copy, and the happy path
+takes six (about 3.5 min).
 
 ```sh
-snap() { liveRO $PGB/psql -X -qAt -v ON_ERROR_STOP=1 -f "$CUT/snapshot.sql"; }
+snap() {  # $1: output file, then psql args; leaves no file when psql fails (17 statements)
+  local o=$1; shift; rm -f "$o" "$o.part"
+  liveRO $PGB/psql -X -qAt -v ON_ERROR_STOP=1 "$@" -f "$CUT/snapshot.sql" -o "$o.part" \
+    && [ -s "$o.part" ] && mv "$o.part" "$o"; }
+both() { [ -s "$1" ] && [ -s "$2" ] || { echo "NO GO: snapshot missing: $1 $2"; return 1; }; }
 rows() {  # $1: output file; one sorted line per row, see below
   rm -f "$1" "$1.raw"
   liveRO $PGB/psql -X -qAt -v ON_ERROR_STOP=1 -f "$CUT/rowhash.sql" -o "$1.raw" \
     && LC_ALL=C sort "$1.raw" > "$1" && rm -f "$1.raw"; }
+smoke_clean() {  # removes only what step 7 added; migrated schema only (before the backout)
+  [ -e "$CUT/smoke-started" ] || { echo "smoke_clean: no smoke-started marker, nothing deleted"; return 0; }
+  [ -s "$CUT/smoke-hashes.txt" ] || { echo "NO GO: smoke-started without smoke-hashes.txt; Rollback B"; return 1; }
+  live $PGB/psql -X -v ON_ERROR_STOP=1 -v hs="$(paste -sd, "$CUT/smoke-hashes.txt")" -f - <<'SQL'
+BEGIN;
+CREATE TEMP TABLE smoke_h ON COMMIT DROP AS
+  SELECT DISTINCT h AS hash FROM unnest(string_to_array(:'hs', ',')) AS h WHERE h <> '';
+INSERT INTO smoke_h SELECT DISTINCT hash FROM documents  -- smoke_free proved none existed before step 7
+  WHERE index_name = 'development' AND collection = 'cutover-smoke';
+DELETE FROM documents WHERE index_name = 'development' AND collection = 'cutover-smoke';
+DELETE FROM smoke_h s WHERE EXISTS (SELECT 1 FROM documents d WHERE d.hash = s.hash);
+DELETE FROM vectors WHERE hash_seq IN (SELECT cv.hash || '_' || cv.seq FROM content_vectors cv JOIN smoke_h USING (hash));
+DELETE FROM content_vectors WHERE hash IN (SELECT hash FROM smoke_h);
+DELETE FROM content WHERE hash IN (SELECT hash FROM smoke_h);
+DELETE FROM store_collections WHERE index_name = 'development' AND name = 'cutover-smoke';
+COMMIT;
+SQL
+}
 ```
 
 The row fingerprint is `scripts/cutover-rowhash.sql` (copied to
@@ -64,8 +90,8 @@ The row fingerprint is `scripts/cutover-rowhash.sql` (copied to
 `documents` (`id`), `content` (`hash`), `content_vectors` (`hash/seq`) and
 `vectors` (`hash_seq`), `<row>` again the whole row as jsonb minus
 `index_name`. `rows` sorts it with `LC_ALL=C` and leaves no file when psql
-fails. At about 670 k rows expect a file of roughly 40-50 MB and a run of
-about a minute (it md5s every embedding); measure both in the re-rehearsal.
+fails. Measured on the copy: 1.32 M lines, 144 MB, about 23 s (it md5s
+every embedding).
 Rollback A compares the step 4 file with one taken after the backout.
 
 ## 1. Go/no-go gates
@@ -79,7 +105,7 @@ Every gate must pass. Any failure is NO-GO: stop, change nothing.
 | G3 | owner map current | regenerate it (section 1a) | output equals the VALUES block in `0001-index-scope.sql`; a difference needs a qmd PR first |
 | G4 | tables owned by qmd | `liveRO $PGB/psql -XAtc "SELECT tablename||'='||tableowner FROM pg_tables WHERE schemaname='public' ORDER BY 1"` | every line ends `=qmd` |
 | G5 | no other host will write | every other host that runs qmd against this database (Bilby CT109 and any `RTECH_QMD_WRITE_INDEXES` client) is stopped by its owner and stays stopped until it runs build C. qmd 2.6.3 does NOT refuse the migrated store: its `update` inserts content and then fails on `ON CONFLICT` (R2b F3), and even its reads sync the registry unscoped, deleting other indexes' `store_collections` rows while their `config_hash` stays, after which build C's `update` prints "No collections found" (rehearsal) | owners confirm in writing, and each owner's index name (the store file name its writer uses, e.g. `bilby-ct109`) is written one per line to `$CUT/other-writer-indexes.txt`. `index_name` does not exist before step 5, so step 5 records `SELECT DISTINCT index_name` right after the migration (`$CUT/migrated-indexes.txt`); Rollback A deletes only names on the G5 list that are not on the migrated list |
-| G6 | tools | `$PGB/pg_dump --version` is 18.x; `/opt/homebrew/Cellar/pgvector/0.8.6` exists (restore drill); 3 GB free under `$CUT` and 15 GB on the drill volume | all true |
+| G6 | tools | `$PGB/pg_dump --version` is 18.x; `/opt/homebrew/Cellar/pgvector/0.8.6` exists (restore drill); `df -h "$CUT"`: 3 GB free for `$CUT` plus 15 GB for the drill, which lives at `$CUT/drill` on the same volume, so `Avail` at least 18 GB | all true |
 | G7 | embed backend | `curl -sf https://llama-swap.rodaddy.live/v1/models >/dev/null` | rc 0 |
 | G8 | binary snapshot runs | step 2 below | `--version` rc 0 from the copy |
 
@@ -103,7 +129,7 @@ for c in sorted(colls):
 print("\n  ,".join("  ('%s', '%s')" % ((o[0] if (o := owners.get(c)) else "legacy"), c) for c in sorted(colls)))
 PY
 sed -n '/^INSERT INTO owner/,/;$/p' "$QMD_REPO/migrations/postgres/0001-index-scope.sql" \
-  | sed '1d;$s/;$//' | diff -w - "$CUT/owner-values.sql" && echo OWNER_MAP_SAME
+  | sed '1d;$d' | diff -w - "$CUT/owner-values.sql" && echo OWNER_MAP_SAME
 ```
 
 A `COLLISION` line for a collection that has rows is NO-GO.
@@ -120,12 +146,27 @@ preserves only links (R2b F4). Take a self-contained copy:
 "$QMD_REPO/scripts/qmd-binary-snapshot.sh" "$CUT/qmd-old"
 /opt/homebrew/opt/node@24/bin/node "$CUT/qmd-old/dist/cli/qmd.js" --version | tee "$CUT/qmd-old.version"
 cat "$CUT/qmd-old/SNAPSHOT.txt"
+EXP_VERSION="$(cat "$CUT/qmd-old.version")"
+EXP_CLI="$(awk '/^sha256_cli:/ { print $2 }' "$CUT/qmd-old/SNAPSHOT.txt")"
+EXP_STORE="$(awk '/^sha256_store:/ { print $2 }' "$CUT/qmd-old/SNAPSHOT.txt")"
+qmd_resume_check() {  # $1: the host's qmd command, $2: the package dir it runs
+  local v cli store refs
+  v="$("$1" --version 2>&1)"
+  cli="$(shasum -a 256 "$2/dist/cli/qmd.js" | cut -d' ' -f1)"
+  store="$(shasum -a 256 "$2/dist/store.js" | cut -d' ' -f1)"
+  refs="$(grep -c index_name "$2/dist/store.js")"
+  echo "version=$v sha256_cli=$cli sha256_store=$store index_name_refs=$refs"
+  [ "$v" = "$EXP_VERSION" ] && [ "$cli" = "$EXP_CLI" ] && [ "$store" = "$EXP_STORE" ] && [ "$refs" = 0 ] \
+    && echo RESUME_OK || echo "HOLD: writer stays paused"
+}
+{ declare -p EXP_VERSION EXP_CLI EXP_STORE; declare -f qmd_resume_check; } > "$CUT/resume-check.sh"
 ```
 
 GO: `--version` rc 0; `SNAPSHOT.txt` shows `index_name_refs_in_store_js: 0`
 (the old build) and its `sha256_store`. The version line alone cannot tell old
-from new (R2a F3); the hash can. `$CUT/qmd-old.version` and `SNAPSHOT.txt` are
-what step 9 checks every writer against after a rollback.
+from new (R2a F3); the hash can. `$CUT/resume-check.sh` holds the expected
+version and hashes and `qmd_resume_check`, the binary check step 9 and
+Rollback B run.
 
 ## 3. Pause every qmd writer
 
@@ -143,9 +184,9 @@ not identified. Writers stay paused until step 8.
 ## 4. Snapshot, dump, restore drill
 
 ```sh
-snap > "$CUT/live-0.snap"
+snap "$CUT/live-0.snap"
 live $PGB/pg_dump -Fc -Z zstd:1 -f "$CUT/qmd.dump"
-snap > "$CUT/live-1.snap"
+snap "$CUT/live-1.snap"
 cmp "$CUT/live-0.snap" "$CUT/live-1.snap" && echo NO_WRITES_DURING_DUMP
 rows "$CUT/rows-pre.txt" && wc -l < "$CUT/rows-pre.txt"           # Rollback A's baseline
 $PGB/pg_restore --list "$CUT/qmd.dump" | grep -c 'TABLE DATA'   # 7
@@ -197,9 +238,9 @@ step 7 passes, then remove it.
 
 ```sh
 live $PGB/psql -X -v ON_ERROR_STOP=1 -f "$QMD_REPO/migrations/postgres/0001-index-scope.sql"
-snap > "$CUT/live-2.snap"
+snap "$CUT/live-2.snap"
 mig() { grep -v -E '^(documents|store_collections|store_config)\.idx\||^store_config\.config_hash\|' "$1"; }
-diff <(mig "$CUT/live-1.snap") <(mig "$CUT/live-2.snap") && echo CONTENT_UNCHANGED
+both "$CUT/live-1.snap" "$CUT/live-2.snap" && diff <(mig "$CUT/live-1.snap") <(mig "$CUT/live-2.snap") && echo CONTENT_UNCHANGED
 diff "$CUT/live-1.snap" "$CUT/live-2.snap"                       # the expected lines only, see GO
 for t in documents store_collections store_config; do
   awk -F'|' -v t="$t.idx" '$1 == t { n += $3 } END { print t, n + 0 }' "$CUT/live-1.snap"
@@ -229,8 +270,9 @@ expected changes, the ones R2a saw:
   per owner-map index, the n summing to N.
 - `store_collections.idx|(none)|...` becomes one line per index that owns a
   registry row (`development` on the Mini), counts summing to the old one.
-- `store_config.idx|(none)|k|H` becomes `store_config.idx|development|k|H`,
-  same k and same H.
+- if present, `store_config.idx|(none)|k|H` becomes
+  `store_config.idx|development|k|H`, same k and same H. When `store_config`
+  holds only `config_hash` there is no such line (rehearsal).
 - `store_config.config_hash|(none)|1|...` disappears (the migration deletes the
   only `config_hash` row) and no `store_config.config_hash` line appears.
 
@@ -254,37 +296,94 @@ grep -c index_name ~/node_modules/@tobilu/qmd/dist/store.js   # > 0
 All through `_ob/bin/qmd` (now build C), writers still paused.
 
 ```sh
+smoke_free() {  # the smoke name and the smoke file's hash must be unused in every index
+  [ -s "$CUT/smoke-hashes.txt" ] && [ "$(liveRO $PGB/psql -XAtc "SELECT (SELECT count(*) FROM documents WHERE collection = 'cutover-smoke') + (SELECT count(*) FROM store_collections WHERE name = 'cutover-smoke') + (SELECT count(*) FROM content WHERE hash = '$(cat "$CUT/smoke-hashes.txt")')")" = 0 ] \
+    && echo SMOKE_NAME_FREE || { echo "NO GO: cutover-smoke or its hash exists; nothing was written"; return 1; }; }
 Q=/Volumes/ThunderBolt/Development/_ob/bin/qmd
 $Q --index development status                                   # rc 0, development counts only
 for q in "librarian daemon" "pihole dns record" "forge pr merge"; do
   $Q search -n 10 --json "$q" > "$CUT/new-${q// /-}.json"
   python3 "$QMD_REPO/scripts/search-parity.py" -n 10 "$CUT/old-${q// /-}.json" "$CUT/new-${q// /-}.json"
 done
-snap > "$CUT/live-3.snap"; cmp "$CUT/live-2.snap" "$CUT/live-3.snap" && echo READS_WROTE_NOTHING
+snap "$CUT/live-3.snap"; cmp "$CUT/live-2.snap" "$CUT/live-3.snap" && echo READS_WROTE_NOTHING
+# Writer smoke test: a NEW collection, never an update of an existing one, so
+# no pre-existing row changes and Rollback A stays possible. A scratch config
+# copy keeps ~/.config/qmd/development.yml untouched.
+mkdir -p "$CUT/smoke" "$CUT/smoke-config"
+cp ~/.config/qmd/development.yml "$CUT/smoke-config/development.yml"
+QS() { AQMD_VIA_LIBRARIAN=0 QMD_CONFIG_DIR="$CUT/smoke-config" $Q --index development "$@"; }  # never through a daemon that is still up
+smoke_new() {  # a fresh smoke file, its hash and the pre-smoke snapshot; never over an attempt not yet cleaned up
+  [ ! -e "$CUT/smoke-started" ] || { echo "NO GO: an earlier smoke attempt is not cleaned up; run the cleanup block first"; return 1; }
+  printf '# qmd cutover smoke\n\nRunbook 0001 step 7 writer smoke test, run %s-%s.\n' \
+    "$(date -u +%s%N)" "$RANDOM" > "$CUT/smoke/cutover-smoke.md" \
+    && shasum -a 256 "$CUT/smoke/cutover-smoke.md" | cut -d' ' -f1 > "$CUT/smoke-hashes.txt" \
+    && snap "$CUT/live-3s.snap" -v scope=cutover-smoke; }  # unique text, so its hash (qmd's hashContent) cannot pre-exist
 cd /Volumes/ThunderBolt/Development
-$Q --index development update -c Development --path rtech-infra   # rc 0, "0 removed"
-$Q --index development embed  -c Development --path rtech-infra   # rc 0
-snap > "$CUT/live-4.snap"
+# One chain: a failed step stops every write after it.
+smoke_new && smoke_free && touch "$CUT/smoke-started" \
+  && QS collection add "$CUT/smoke" --name cutover-smoke --mask '*.md' \
+  && [ "$(liveRO $PGB/psql -XAtc "SELECT DISTINCT hash FROM documents WHERE index_name = 'development' AND collection = 'cutover-smoke'")" = "$(cat "$CUT/smoke-hashes.txt")" ] \
+  && QS embed -c cutover-smoke && echo SMOKE_WROTE
+liveRO $PGB/psql -XAtc "SELECT count(*) FROM documents d JOIN content_vectors cv USING (hash) JOIN vectors v ON v.hash_seq = cv.hash || '_' || cv.seq WHERE d.collection = 'cutover-smoke' AND d.index_name = 'development' AND d.active = 1"   # > 0
+snap "$CUT/live-4.snap" -v scope=cutover-smoke
 reg() { grep -E '^(store_collections\.idx|store_config\.idx|store_config\.config_hash)\|' "$1" | grep -v -E '^[a-z_.]+\|development\|'; }
-diff <(reg "$CUT/live-3.snap") <(reg "$CUT/live-4.snap") && echo OTHER_REGISTRY_CONFIG_SAME
+both "$CUT/live-3s.snap" "$CUT/live-4.snap" && diff <(reg "$CUT/live-3s.snap") <(reg "$CUT/live-4.snap") && echo OTHER_REGISTRY_CONFIG_SAME
 dat() { grep -E '^(documents\.coll|documents\.idx|content\.outside|content_vectors\.outside|vectors\.outside)\|' "$1" \
-          | grep -v -E '^documents\.coll\|Development\||^documents\.idx\|development\|'; }
-diff <(dat "$CUT/live-3.snap") <(dat "$CUT/live-4.snap") && echo OTHER_DATA_SAME
-diff "$CUT/live-3.snap" "$CUT/live-4.snap"                       # the intended Development changes only, see GO
+          | grep -v -E '^documents\.coll\|cutover-smoke\||^documents\.idx\|development\|'; }
+both "$CUT/live-3s.snap" "$CUT/live-4.snap" && diff <(dat "$CUT/live-3s.snap") <(dat "$CUT/live-4.snap") && echo OTHER_DATA_SAME
+diff "$CUT/live-3s.snap" "$CUT/live-4.snap"                     # the smoke additions only, see GO
 ```
 
-GO: status rc 0; every query prints `PARITY_SAME`, `PARITY_TIES` or
-`PARITY_CUT` (rc 0; `PARITY_DIFF` is rc 1); `READS_WROTE_NOTHING`; update and
-embed rc 0; `OTHER_REGISTRY_CONFIG_SAME` (registry rows and config values of
-every index but `development` identical); `OTHER_DATA_SAME` (documents of
-every other collection and index, and every content, chunk and vector row
-another collection references, identical); and the full diff changes only
-these intended lines: `documents|`, `documents.coll|Development|`,
-`documents.idx|development|`, `content|`, `content_vectors|`, `vectors|`,
-`llm_cache|`, `store_collections|`, `store_config|`,
-`store_collections.idx|development|`, `store_config.idx|development|`,
-`store_config.config_hash|development|` (the update re-syncs development's
-registry and writes its `config_hash`). Any failure: Rollback A.
+GO: `SMOKE_NAME_FREE` (a `NO GO` line means a `cutover-smoke` document or
+registry row, or a content row with the smoke file's hash, already exists in
+some index: stop the smoke test, nothing was written, and rerun it under
+another name; a `NO GO` from `smoke_new` means an earlier attempt left its
+marker: run the cleanup block below before any rerun, never delete the
+marker by hand); status rc 0; every query prints `PARITY_SAME`, `PARITY_TIES` or
+`PARITY_CUT` (rc 0; `PARITY_DIFF` is rc 1); `READS_WROTE_NOTHING`; collection
+add and embed rc 0 and the added document's hash equal to the one recorded
+before the write, together printed as `SMOKE_WROTE`; the smoke count above
+0 (the new collection's document, its chunks and at least one persisted
+vector exist in index `development`); `OTHER_REGISTRY_CONFIG_SAME`
+(registry rows and config values of every index but `development` identical);
+`OTHER_DATA_SAME` (every `documents.coll` line but `cutover-smoke`, the
+`Development` collection included, every other index's documents, and every
+content, chunk and vector row another collection references, identical); and
+the full diff changes only these lines: `documents|`, the new
+`documents.coll|cutover-smoke|`, `documents.idx|development|`, `content|`,
+`content_vectors|`, `vectors|`, `store_collections|`,
+`store_collections.idx|development|`, `store_config.config_hash|development|`
+(the add re-syncs development's registry and writes its `config_hash`), and
+if present `llm_cache|`, `store_config|` and `store_config.idx|development|`.
+Any failure: Rollback A.
+
+On GO, remove the smoke collection, prove the store is back to its pre-smoke
+state, and only then remove the scratch files:
+
+```sh
+cln() { grep -v -E '^store_config\.config_hash\|development\||^llm_cache\|' "$1"; }
+smoke_clean && snap "$CUT/live-5.snap" -v scope=cutover-smoke && both "$CUT/live-3s.snap" "$CUT/live-5.snap" \
+  && diff <(cln "$CUT/live-3s.snap") <(cln "$CUT/live-5.snap") && echo SMOKE_CLEAN_SAME \
+  && rm -r "$CUT/smoke" "$CUT/smoke-config" && rm "$CUT/smoke-started" "$CUT/smoke-hashes.txt"
+liveRO $PGB/psql -XAtc "SELECT count(*) FROM documents WHERE collection = 'cutover-smoke'"   # 0
+diff "$CUT/live-3s.snap" "$CUT/live-5.snap"                     # allowed lines only, see GO
+```
+
+GO: `SMOKE_CLEAN_SAME`. The full diff may show only
+`store_config.config_hash|development|` (the add wrote development's
+`config_hash` from the scratch config, a copy of `development.yml`) and
+`llm_cache|`; any other line means `smoke_clean` left or removed a row: no
+GO, writers stay paused, Rollback A. `smoke_clean` deletes only the
+`development` index's `cutover-smoke` document and registry row, and content,
+chunk and vector rows only for the hashes in `$CUT/smoke-hashes.txt`
+(written before any write) and the smoke document's own hash, when no
+remaining document references them; without `$CUT/smoke-started` it deletes
+nothing, and with the marker but no hash file it refuses: Rollback B. The
+marker and hash file are removed only after `SMOKE_CLEAN_SAME`.
+
+Rollback A works only while writers are still paused: once real writers
+resume after step 8 they change existing rows, Rollback A's row gate is then
+expected to fail, and Rollback B is the path.
 
 `search-parity.py` compares hits by docid and path at the score qmd prints (2
 decimals). Hits with one score are a tie group, compared as a set. Only the
@@ -323,21 +422,8 @@ hashes differ from the rollback snapshot, stays paused until its owner
 installs the `$CUT/qmd-old` copy there and passes this gate.
 
 ```sh
-EXP_VERSION="$(cat "$CUT/qmd-old.version")"
-EXP_CLI="$(awk '/^sha256_cli:/ { print $2 }' "$CUT/qmd-old/SNAPSHOT.txt")"
-EXP_STORE="$(awk '/^sha256_store:/ { print $2 }' "$CUT/qmd-old/SNAPSHOT.txt")"
-qmd_resume_check() {  # $1: the host's qmd command, $2: the package dir it runs
-  local v cli store refs
-  v="$("$1" --version 2>&1)"
-  cli="$(shasum -a 256 "$2/dist/cli/qmd.js" | cut -d' ' -f1)"
-  store="$(shasum -a 256 "$2/dist/store.js" | cut -d' ' -f1)"
-  refs="$(grep -c index_name "$2/dist/store.js")"
-  echo "version=$v sha256_cli=$cli sha256_store=$store index_name_refs=$refs"
-  [ "$v" = "$EXP_VERSION" ] && [ "$cli" = "$EXP_CLI" ] && [ "$store" = "$EXP_STORE" ] && [ "$refs" = 0 ] \
-    && echo RESUME_OK || echo "HOLD: writer stays paused"
-}
+. "$CUT/resume-check.sh"   # written in step 2
 qmd_resume_check /Volumes/ThunderBolt/Development/_ob/bin/qmd ~/node_modules/@tobilu/qmd
-{ declare -p EXP_VERSION EXP_CLI EXP_STORE; declare -f qmd_resume_check; } > "$CUT/resume-check.sh"
 ```
 
 For another host, its owner copies `$CUT/resume-check.sh` there, sources it,
@@ -351,14 +437,20 @@ no foreign sessions).
 
 ### Rollback A: backout SQL plus the binary snapshot (minutes)
 
-When: a post-check failed, and no second index has written rows that collide
-under the old keys (the backout refuses if one has).
+When: a post-check failed, writers are still paused since step 3 (after step
+8 resumed them the row gate is expected to fail: use Rollback B), and no
+second index has written rows that collide under the old keys (the backout
+refuses if one has).
 
-First remove what other indexes wrote after the cutover. Only names on the G5
+First remove step 7's smoke rows (added rows, which `ROWS_PRESERVED` allows;
+`smoke_clean` from section 0 deletes nothing when step 7 never reached
+`collection add`, and nothing more when it already cleaned up) and what other indexes wrote after the cutover. Only names on the G5
 list that the migration did not create are deleted; a name that is neither
 migrated nor on the G5 list is an unknown writer, and that is Rollback B:
 
 ```sh
+smoke_clean
+liveRO $PGB/psql -XAtc "SELECT count(*) FROM documents WHERE collection = 'cutover-smoke'"   # 0
 liveRO $PGB/psql -XAtc "SELECT index_name FROM documents UNION SELECT index_name FROM store_collections UNION SELECT index_name FROM store_config" \
   | LC_ALL=C sort -u | LC_ALL=C comm -23 - "$CUT/migrated-indexes.txt" > "$CUT/added-indexes.txt"
 LC_ALL=C sort -u "$CUT/other-writer-indexes.txt" | LC_ALL=C comm -23 "$CUT/added-indexes.txt" -   # must print nothing
@@ -381,7 +473,8 @@ mv ~/node_modules/@tobilu/qmd ~/node_modules/@tobilu/.qmd-new-rolled-back
 cp -R "$CUT/qmd-old" ~/node_modules/@tobilu/qmd
 shasum -a 256 ~/node_modules/@tobilu/qmd/dist/store.js          # = sha256_store in SNAPSHOT.txt
 /Volumes/ThunderBolt/Development/_ob/bin/qmd --index development status   # rc 0 with counts
-snap > "$CUT/rollback-a.snap"; diff "$CUT/live-1.snap" "$CUT/rollback-a.snap"
+snap "$CUT/rollback-a.snap"; diff "$CUT/live-1.snap" "$CUT/rollback-a.snap"   # llm_cache| at most
+both "$CUT/live-1.snap" "$CUT/rollback-a.snap" && diff <(grep -v '^llm_cache|' "$CUT/live-1.snap") <(grep -v '^llm_cache|' "$CUT/rollback-a.snap") && echo ROLLBACK_A_SNAP_SAME
 rm -f "$CUT/rows-post.txt" "$CUT/rows-lost.txt"                 # a stale file must never pass the gate
 # Every step must succeed: an unreadable file or a failed comm prints no ROWS_PRESERVED.
 rows "$CUT/rows-post.txt" \
@@ -393,13 +486,14 @@ rows "$CUT/rows-post.txt" \
 
 GO: backout rc 0; `ROWS_PRESERVED` (every row that existed at step 4 is
 present with the same fingerprint; `rows-lost.txt` lists any row lost or
-changed, and the `comm -13` lines are rows the smoke test or a writer added
-after the cutover, listed for the operator only). No `ROWS_PRESERVED`,
-whether the gate failed or could not run: Rollback B. The diff shows only the `store_config.config_hash|(none)|1|`
-line gone and, if step 7 ran its update and embed, the `documents|`,
-`documents.coll|Development|`, `documents.idx|(none)|`, `content|`,
-`content_vectors|`, `vectors|` and `llm_cache|` lines changed by what it
-added; every `.outside|` and every other `documents.coll|` line is identical.
+changed, and the `comm -13` lines are rows a writer added after the cutover,
+listed for the operator only). No `ROWS_PRESERVED`, whether the gate failed or
+could not run: Rollback B. `ROLLBACK_A_SNAP_SAME`: the full diff may show
+only the `llm_cache|` line (the smoke embed and the reads may add cache rows);
+everything else must be empty, because `smoke_clean` removed step 7's rows
+and the old binary's `status` rewrites `store_config.config_hash|(none)|1|`
+identically, so that line stays (rehearsal). Every `.outside|` and every
+`documents.coll|` line is identical. No `ROLLBACK_A_SNAP_SAME`: Rollback B.
 Check `status`, not only a search: an old binary that cannot read the store
 can print "No results found" with rc 0 (R2a F2). Then step 9, then step 8 for
 each writer that printed `RESUME_OK`.
@@ -407,25 +501,46 @@ each writer that printed `RESUME_OK`.
 ### Rollback B: full restore from the dump (minutes to tens of minutes)
 
 When: a snapshot diff shows lost or altered rows, Rollback A printed no
-`ROWS_PRESERVED`, or Rollback A refused or failed. Restore in place into the existing `qmd` database, which keeps its C
+`ROWS_PRESERVED`, Rollback A refused or failed, or writers already resumed
+after step 8.
+
+Binary first, decided by the step 9 check, not by which rollback ran
+before: on `HOLD` the installed copy moves aside to a new timestamped name
+(never into an existing directory) and `$CUT/qmd-old` is copied in; the
+re-check must print `RESUME_OK`.
+
+```sh
+. "$CUT/resume-check.sh"   # written in step 2
+QCMD=/Volumes/ThunderBolt/Development/_ob/bin/qmd
+QPKG=~/node_modules/@tobilu/qmd
+r="$(qmd_resume_check "$QCMD" "$QPKG")"; echo "$r"
+case "$r" in
+  *RESUME_OK) echo BINARY_ALREADY_OLD ;;
+  *) ASIDE="$(dirname "$QPKG")/.qmd-rolled-back-$(date -u +%Y%m%dT%H%M%SZ)"
+     [ ! -e "$ASIDE" ] && { [ ! -e "$QPKG" ] || mv "$QPKG" "$ASIDE"; } && cp -R "$CUT/qmd-old" "$QPKG" ;;
+esac
+qmd_resume_check "$QCMD" "$QPKG"                                 # RESUME_OK
+```
+
+Then restore in place into the existing `qmd` database, which keeps its C
 collation (never into a freshly created database with another locale, R2a
 F1). The `vector` extension is not owned by `qmd`, so leave it out of the list:
 
 ```sh
-# binary first: Rollback A's mv and cp lines
 $PGB/pg_restore --list "$CUT/qmd.dump" | grep -v ' EXTENSION ' > "$CUT/restore.list"
 # The HNSW rebuild dominates and spills to disk when maintenance_work_mem is
-# small: 4 min locally at 4 GB, 51 min at the 64 MB default (rehearsal).
-# 1 GB fits the general pod (4 Gi limit, 1 GB shared_buffers).
+# small: 7.9 min in place at 4 GB with 2 workers (5 min with 4 workers as
+# postgres), 51 min at the 64 MB default (rehearsals). 1 GB fits the general
+# pod (4 Gi limit, 1 GB shared_buffers); live at 1 GB is not measured and slower.
 PGOPTIONS='-c maintenance_work_mem=1GB -c max_parallel_maintenance_workers=2' \
 PGPASSWORD="$(security find-generic-password -s qmd-postgres -a qmd -w)" \
   $PGB/pg_restore -h 10.71.20.167 -p 5432 -U qmd -d qmd --clean --if-exists \
   --exit-on-error -j 4 -L "$CUT/restore.list" "$CUT/qmd.dump"
-snap > "$CUT/rollback-b.snap"; cmp "$CUT/live-1.snap" "$CUT/rollback-b.snap" && echo RESTORED_IDENTICAL
+snap "$CUT/rollback-b.snap"; cmp "$CUT/live-1.snap" "$CUT/rollback-b.snap" && echo RESTORED_IDENTICAL
 /Volumes/ThunderBolt/Development/_ob/bin/qmd --index development status
 ```
 
-GO: `RESTORED_IDENTICAL` and status rc 0. Everything written after the dump
+GO: the binary re-check `RESUME_OK`, `RESTORED_IDENTICAL` and status rc 0. Everything written after the dump
 is gone; re-run the librarian's update to re-index it. Then step 9, then step
 8 for each writer that printed `RESUME_OK`.
 
@@ -460,6 +575,6 @@ the recovery cluster after. Not rehearsed.
 | default search: NEW on the migrated copy vs OLD on the same copy, 5 queries x search/vsearch/scoped, plus query x2 | search and vsearch: 13 exact, 4 equal-score order swaps, 2 split ties at the -n cut, 1 where OLD returned 0 hits and NEW the 10 OLD returns on the pristine copy (HNSW neighbours mostly inactive). `query`: identical to OLD once the vector loop change is removed, so its differences come only from that fix | fix/cutover-blockers |
 | reads (`search`, `vsearch`, `status`, `ls` with `--index ref-king-skippy`, `--index global_docs_instructions`) leave the registry and snapshot unchanged | unchanged | fix/cutover-blockers |
 | Rollback A as role qmd (backout twice, then the binary snapshot reads) | backout rc 0 twice, 0 `index_name` columns left, documents/content/vectors identical to pristine; snapshot binary `status` and `search` rc 0 | fix/cutover-blockers |
-| Rollback B as role qmd (in-place `pg_restore --clean`, no extension entries), after migrate + backout + re-migrate | rc 0, snapshot IDENTICAL to pristine, old binary `status` rc 0; 3037 s at the 64 MB maintenance_work_mem default (HNSW build), vs about 4 min at 4 GB | fix/cutover-blockers |
-| unfiltered `vsearch` timing | an unfiltered vector query whose nearest neighbours are mostly inactive documents widens k up to 800, then falls back to the exact arm, a scan of every vector (about 604 k rows on live). No lane report recorded its time: measure in the re-rehearsal | not yet measured |
+| Rollback B as role qmd (in-place `pg_restore --clean`, no extension entries), after migrate + backout + re-migrate | rc 0, snapshot IDENTICAL to pristine, old binary `status` rc 0; 3037 s at the 64 MB maintenance_work_mem default (HNSW build); 7.9 min in place at 4 GB with 2 workers (5 min with 4 workers as postgres); live at 1 GB not measured | fix/cutover-blockers, r3 |
+| unfiltered `vsearch` timing | 0.4-0.5 s for 5 unfiltered queries; the forced exact-scan fallback (taken when the nearest neighbours are mostly inactive documents: widen k to 800, then scan all 604 k vectors) about 3 s | r3 |
 | binary snapshot of a symlink-farm install, source moved aside | `--version` and `status` rc 0 from the copy; `cp -a` of the farm fails | fix/cutover-blockers |
