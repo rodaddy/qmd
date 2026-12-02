@@ -26,6 +26,7 @@ texts/
 !skills/**/*.md
 !finetune/*.md
 !docs/*.md
+!docs/runbooks/*.md
 finetune/outputs/
 finetune/data/train/
 .claude/

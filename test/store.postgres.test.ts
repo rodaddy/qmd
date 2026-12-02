@@ -318,6 +318,37 @@ describe.skipIf(!RUN_POSTGRES_TESTS)("Postgres backend integration", () => {
         ),
       [A_README, "qmd://rtech-infra/README.md"],
     ],
+    [
+      "searchVec past 100 nearest vectors of inactive documents",
+      async (s: Ctx) => {
+        for (let i = 0; i < 120; i++) {
+          s.b.insertContent(`hash-x${i}`, `junk ${i}`, NOW);
+          s.b.insertDocument("junk", `x${i}.md`, "X", `hash-x${i}`, NOW, NOW);
+          s.b.insertEmbedding(
+            `hash-x${i}`,
+            0,
+            0,
+            new Float32Array([0, 0.001 * i, 1]),
+            "test",
+            NOW,
+          );
+        }
+        s.b.db
+          .prepare(`UPDATE documents SET active = 0 WHERE collection = 'junk'`)
+          .run();
+        return paths(
+          await s.b.searchVec(
+            "q",
+            s.mod.DEFAULT_EMBED_MODEL,
+            5,
+            undefined,
+            undefined,
+            [0, 0, 1],
+          ),
+        ).sort();
+      },
+      [A_README, "qmd://rtech-infra/README.md"].sort(),
+    ],
     ["getStatus counts B only", (s: Ctx) => s.b.getStatus().totalDocuments, 1],
     ["deleteInactiveDocuments", (s: Ctx) => s.b.deleteInactiveDocuments(), 0],
     [
@@ -336,6 +367,82 @@ describe.skipIf(!RUN_POSTGRES_TESTS)("Postgres backend integration", () => {
       "CLI get of an ?index= path whose config file is absent",
       (s: Ctx) => runCli(["get", A_README]).out.includes("alpha"),
       true,
+    ],
+    [
+      "CLI read verb with a changed config file (no registry write)",
+      async () => {
+        await writeFile(
+          join(testConfigDir, "idx_a.yml"),
+          YAML.stringify({ collections: { other: { path: "/o" } } }),
+          "utf-8",
+        );
+        return runCli(["--index", "idx_a", "search", "alpha"]).status;
+      },
+      0,
+    ],
+    [
+      "CLI default search reaches a collection no registry row names",
+      (s: Ctx) => {
+        s.b.insertContent("hash-n", "legacy note body", NOW);
+        s.b.insertDocument("notes", "n.md", "N", "hash-n", NOW, NOW);
+        return runCli(["search", "legacy", "--json"]).out.includes(
+          "qmd://notes/n.md",
+        );
+      },
+      true,
+    ],
+    [
+      "default scope drops a collection only in the index that excludes it",
+      async (s: Ctx) => {
+        // idx_c excludes `notes`, idx_b includes it: C's note stays out of FTS
+        // and vector search; with C alone in scope nothing matches.
+        const c = s.mod.createStore(undefined, "idx_c");
+        try {
+          const notes = (includeByDefault: boolean) => ({
+            collections: {
+              notes: { path: "/n", pattern: "**/*.md", includeByDefault },
+            },
+          });
+          s.mod.syncConfigToDb(c.db, notes(false));
+          s.mod.syncConfigToDb(s.b.db, notes(true));
+          c.insertContent("hash-c", "gamma hidden", NOW);
+          c.insertDocument("notes", "c.md", "C", "hash-c", NOW, NOW);
+          c.insertEmbedding(
+            "hash-c",
+            0,
+            0,
+            new Float32Array([0, 0, 1]),
+            "test",
+            NOW,
+          );
+          s.b.insertContent("hash-bn", "gamma kept", NOW);
+          s.b.insertDocument("notes", "b.md", "B", "hash-bn", NOW, NOW);
+          const scope = s.mod.searchIndexCollectionNames(s.b.db)!;
+          const onlyC = s.mod.searchIndexCollectionNames(s.b.db, ["idx_c"])!;
+          return [
+            paths(s.b.searchFTS("gamma", 10, scope)),
+            paths(
+              await s.b.searchVec(
+                "q",
+                s.mod.DEFAULT_EMBED_MODEL,
+                10,
+                scope,
+                undefined,
+                [0, 0, 1],
+              ),
+            ).sort(),
+            s.b.searchFTS("gamma", 10, onlyC, undefined, true, ["idx_c"])
+              .length,
+          ];
+        } finally {
+          c.close();
+        }
+      },
+      [
+        ["qmd://notes/b.md"],
+        [A_README, "qmd://rtech-infra/README.md"].sort(),
+        0,
+      ],
     ],
     [
       "CLI read verb on an index whose config file is absent",
@@ -417,7 +524,7 @@ function snapshotA(db: Ctx["a"]["db"]) {
       `SELECT path, hash, active FROM documents WHERE index_name = 'idx_a' ORDER BY path`,
     ),
     collections: q(
-      `SELECT name, path FROM store_collections WHERE index_name = 'idx_a' ORDER BY name`,
+      `SELECT * FROM store_collections WHERE index_name = 'idx_a' ORDER BY name`,
     ),
     config: q(
       `SELECT key, value FROM store_config WHERE index_name = 'idx_a' ORDER BY key`,

@@ -142,10 +142,26 @@ function searchIndexFilter(
   return names === "all" ? null : buildCollectionFilterClause(column, names);
 }
 
+/** Joins a pair entry: "<index_name>\x1f<collection>" (Postgres default scope). */
+export const INDEX_COLLECTION_SEP = "\x1f";
+/** A pair entry no document has: an empty default scope matches nothing. */
+const MATCH_NO_COLLECTION = INDEX_COLLECTION_SEP;
+
+/** The collection a filter entry names (a pair entry or a bare name). */
+export function filterEntryCollection(entry: string): string {
+  return entry.slice(entry.indexOf(INDEX_COLLECTION_SEP) + 1);
+}
+
 /**
- * Collection names registered in the searched indexes (Postgres): the
- * include_by_default ones, or all with `defaultsOnly=false`. null on SQLite,
- * where the caller's own config is the whole registry.
+ * Collection names of the searched indexes (Postgres): registered ones plus
+ * every collection that has documents. Indexes with no registry rows (legacy,
+ * an index no client on this host has written) still count, so default search
+ * covers every document the pre-index-scope binary searched. With
+ * `defaultsOnly` a registry row with include_by_default = 0 drops its
+ * collection in that index only, so the result is (index, collection) pair
+ * entries (see INDEX_COLLECTION_SEP); [] means "no collection filter"
+ * (nothing is excluded) and [MATCH_NO_COLLECTION] means "match nothing".
+ * null on SQLite, where the caller's own config is the whole registry.
  */
 export function searchIndexCollectionNames(
   db: Database,
@@ -153,17 +169,47 @@ export function searchIndexCollectionNames(
   defaultsOnly: boolean = true,
 ): string[] | null {
   if (!isPostgresDb(db)) return null;
-  const filter = searchIndexFilter(db, "index_name", indexes);
-  const where = [
-    ...(defaultsOnly ? ["COALESCE(include_by_default, 1) = 1"] : []),
-    ...(filter ? [filter.sql] : []),
+  const regFilter = searchIndexFilter(db, "s.index_name", indexes);
+  const docFilter = searchIndexFilter(db, "d.index_name", indexes);
+  const excluded = `EXISTS (SELECT 1 FROM store_collections x
+       WHERE x.index_name = d.index_name AND x.name = d.collection
+         AND COALESCE(x.include_by_default, 1) = 0)`;
+  if (defaultsOnly) {
+    // No exclusion in scope: every collection of the searched indexes, which
+    // the index filter alone already selects (and keeps the fast vector path).
+    const any = db
+      .prepare(
+        `SELECT 1 AS x FROM store_collections s WHERE COALESCE(s.include_by_default, 1) = 0${regFilter ? ` AND ${regFilter.sql}` : ""} LIMIT 1`,
+      )
+      .get(...(regFilter?.params ?? []));
+    if (!any) return [];
+  }
+  const regWhere = [
+    ...(defaultsOnly ? ["COALESCE(s.include_by_default, 1) = 1"] : []),
+    ...(regFilter ? [regFilter.sql] : []),
   ];
+  const docWhere = [
+    ...(defaultsOnly ? [`NOT ${excluded}`] : []),
+    ...(docFilter ? [docFilter.sql] : []),
+  ];
+  const where = (w: string[]) => (w.length ? ` WHERE ${w.join(" AND ")}` : "");
+  // An exclusion is per index, so the default scope keeps index identity.
+  const idx = (alias: string) =>
+    defaultsOnly ? `${alias}.index_name AS i, ` : "";
   const rows = db
     .prepare(
-      `SELECT DISTINCT name FROM store_collections${where.length ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY name`,
+      `SELECT ${idx("s")}s.name FROM store_collections s${where(regWhere)}
+       UNION
+       SELECT ${idx("d")}d.collection FROM documents d${where(docWhere)}
+       ORDER BY ${defaultsOnly ? "1, 2" : "1"}`,
     )
-    .all(...(filter?.params ?? [])) as { name: string }[];
-  return rows.map((r) => r.name);
+    .all(...(regFilter?.params ?? []), ...(docFilter?.params ?? [])) as {
+    i?: string;
+    name: string;
+  }[];
+  if (!defaultsOnly) return rows.map((r) => r.name);
+  if (rows.length === 0) return [MATCH_NO_COLLECTION];
+  return rows.map((r) => `${r.i}${INDEX_COLLECTION_SEP}${r.name}`);
 }
 
 /** A hit from another index than the caller's carries `?index=` (buildVirtualPath). */
@@ -5660,6 +5706,17 @@ export function buildCollectionFilterClause(
     Array.isArray(collections) ? collections : [collections]
   ).filter((c): c is string => Boolean(c));
   if (names.length === 0) return null;
+  // Pair entries (default scope on Postgres) match on (index_name, collection).
+  if (names.some((n) => n.includes(INDEX_COLLECTION_SEP))) {
+    const idxColumn = column.replace(/collection$/, "index_name");
+    return {
+      sql: `(${idxColumn}, ${column}) IN (${names.map(() => "(?, ?)").join(", ")})`,
+      params: names.flatMap((n) => [
+        n.slice(0, Math.max(0, n.indexOf(INDEX_COLLECTION_SEP))),
+        filterEntryCollection(n),
+      ]),
+    };
+  }
   if (names.length === 1) return { sql: `${column} = ?`, params: names };
   return {
     sql: `${column} IN (${names.map(() => "?").join(", ")})`,
@@ -6096,16 +6153,18 @@ export async function searchVec(
         })() as unknown as PgVecRow[];
       };
 
-      if (!postFilter) {
-        return dedupePgVecRows(db, knnRows(firstK), limit, withContext);
-      }
+      // Unfiltered too: most nearest vectors can belong to inactive documents
+      // (measured 2026-12-01 on a copy of live: 78 of a vector's 100 nearest),
+      // so one HNSW build returned 10 hits and another 0 for the same data.
+      // A page filled at the first k is the old single-shot answer unchanged.
       for (let k = firstK; k <= 800; k *= 2) {
         const rows = knnRows(k);
         if (new Set(rows.map((r) => r.filepath)).size >= limit) {
           return dedupePgVecRows(db, rows, limit, withContext);
         }
       }
-      // A collection too small to fill the page from the index: exact arm below.
+      // Too few active documents among the neighbours: exact arm below.
+      // An unfiltered fallback scans every vector; the cutover rehearsal records its timing.
     }
 
     let sql = `

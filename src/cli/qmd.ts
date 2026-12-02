@@ -104,6 +104,7 @@ import {
   deleteStoreConfig,
   indexScope,
   searchIndexCollectionNames,
+  filterEntryCollection,
   type SearchIndexes,
   type ReindexResult,
   type ReindexTimings,
@@ -168,6 +169,24 @@ let store: ReturnType<typeof createStore> | null = null;
 let storeDbPathOverride: string | undefined;
 let currentIndexName = "index";
 
+// Read verbs never write the shared Postgres registry: syncing on a read let
+// any client's `--index X search` register X's collections and config_hash,
+// so what other hosts searched depended on who had read what. Writers
+// (update, embed, collection/context edits) still sync.
+const READ_VERBS = new Set([
+  "search",
+  "vsearch",
+  "vector-search",
+  "query",
+  "deep-search",
+  "get",
+  "multi-get",
+  "ls",
+  "status",
+  "mcp", // tools: query, get, multi_get, status (all read-only)
+]);
+let syncOnOpen = true;
+
 function getStore(): ReturnType<typeof createStore> {
   if (!store) {
     store = createStore(storeDbPathOverride, currentIndexName);
@@ -185,7 +204,7 @@ function getStore(): ReturnType<typeof createStore> {
       const config = loadConfig();
       // An empty config would delete every registry row of this index; a host
       // without the index's store file must not do that (read verbs included).
-      if (configExists()) syncConfigToDb(store.db, config);
+      if (configExists() && syncOnOpen) syncConfigToDb(store.db, config);
       else if (process.env.QMD_DEBUG === "1")
         console.error(`qmd: no ${getConfigPath()}; skipping config sync`);
       // Install the configuration and let the backend be BUILT from it.
@@ -3194,7 +3213,9 @@ function filterByCollections<T extends { filepath?: string; file?: string }>(
   collectionNames: string[],
 ): T[] {
   if (collectionNames.length <= 1) return results;
-  const prefixes = collectionNames.map((n) => `qmd://${n}/`);
+  const prefixes = collectionNames.map(
+    (n) => `qmd://${filterEntryCollection(n)}/`,
+  );
   return results.filter((r) => {
     const path = r.filepath || r.file || "";
     return prefixes.some((p) => path.startsWith(p));
@@ -3409,7 +3430,9 @@ async function vectorSearch(
       // Post-filter for multi-collection
       if (collectionNames.length > 1) {
         results = results.filter((r) => {
-          const prefixes = collectionNames.map((n) => `qmd://${n}/`);
+          const prefixes = collectionNames.map(
+            (n) => `qmd://${filterEntryCollection(n)}/`,
+          );
           return prefixes.some((p) => r.file.startsWith(p));
         });
       }
@@ -3571,7 +3594,9 @@ async function querySearch(
       // Post-filter for multi-collection
       if (collectionNames.length > 1) {
         results = results.filter((r) => {
-          const prefixes = collectionNames.map((n) => `qmd://${n}/`);
+          const prefixes = collectionNames.map(
+            (n) => `qmd://${filterEntryCollection(n)}/`,
+          );
           return prefixes.some((p) => r.file.startsWith(p));
         });
       }
@@ -5395,6 +5420,8 @@ if (isMain) {
     showHelp();
     process.exit(cli.values.help ? 0 : 1);
   }
+
+  syncOnOpen = !(getBackend() === "postgres" && READ_VERBS.has(cli.command));
 
   switch (cli.command) {
     case "context": {
