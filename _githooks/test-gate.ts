@@ -1,6 +1,7 @@
 #!/opt/homebrew/opt/node@24/bin/node
 /**
  * test-gate -- the server-side and pre-commit test rules (development#1239).
+ * Exit codes: 0 DONE, 2 USAGE, 3 CANNOT-CHECK, 4 REFUSED
  *
  * WHY. Rico, 2026-10-13: "something that'll block a shit ton of stupid tests
  * from even being allowed to be fucking pushed or committed" and "we do
@@ -36,14 +37,25 @@
  *   COVERAGE         coverage flags or config in YAML under .forgejo/, .github/ or a named config
  *   GITIGNORE        `.gitignore` ignores neither `tests/` nor `tests/coverage/` as a directory,
  *                    or a file under `tests/coverage/` is tracked
+ *   PY_*             python shape, on changed paths only (rtech-infra#4957): P1 PY_LEGACY_DEPS an
+ *                    added requirements*.txt/setup.py/setup.cfg/Pipfile(.lock)/poetry.lock; P2 PY_NO_LOCK an
+ *                    added or modified pyproject.toml with [project] (or one whose uv.lock the change deletes)
+ *                    and no uv.lock beside it or in an ancestor; an added one outside a uv workspace member
+ *                    also needs P3 PY_NO_FLEET_INDEX the fleet [[tool.uv.index]] as default (or a
+ *                    `# python-shape: off-fleet <reason>` comment) and P4 PY_NO_TY "ty" in [dependency-groups];
+ *                    P5 PY_BARE_SHEBANG an added file whose shebang runs python instead of `uv run`.
+ *                    A pure rename (R100) is a move, not an addition.
  *
  * test-audit.ts imports the rule definitions exported here; this file is the
  * one place each rule is written.
  *
- * Exit 0 pass (one stdout line), 1 violations (one stderr line each,
- * `test-gate: <RULE>: <detail>`), 3 harness error (a git call failed).
+ * Exit 0 pass (one stdout line), 4 refused: rule violations (one stdout line
+ * each, `test-gate: <RULE>: <detail>`), 2 bad arguments, 3 cannot check (a git
+ * call failed, a rev is unknown, Node too old). Every nonzero exit prints
+ * exactly one stderr line: `test-gate: <NAME> (<code>): <what> -- next: <action>`.
  */
 import { spawnSync } from "node:child_process";
+import { matchesGlob } from "node:path";
 
 const BUDGET_FILE = ".test-budget";
 const COVERAGE_DIR = "tests/coverage/";
@@ -60,6 +72,10 @@ export function isTestPath(path: string): boolean {
 
 /** The generated coverage tree: never counted, never judged. */
 export const isExcluded = (path: string): boolean => path.startsWith(COVERAGE_DIR);
+/** Routing-bench grading fixtures: other repos' tests copied in by
+ * _ob/bench/model-routing/promote.ts and read only by its score.mjs; never this
+ * repo's tests, so a real test parked there is never counted or judged. */
+export const isBenchFixture = (path: string): boolean => path.startsWith("_ob/bench/model-routing/hidden/");
 const baseName = (path: string): string => path.split("/").pop() ?? "";
 
 const LOCKFILES = new Set([
@@ -983,7 +999,7 @@ function parseBudget(text: string): number | null {
 function countTests(src: Source): number {
   let count = 0;
   for (const path of src.files) {
-    if (isExcluded(path) || !isTestPath(path) || !hasTestSyntax(path)) continue;
+    if (isExcluded(path) || isBenchFixture(path) || !isTestPath(path) || !hasTestSyntax(path)) continue;
     const lines = read(src, path).split("\n");
     for (let i = 0; i < lines.length; i++) count += countTestsInLine(path, lines, i);
   }
@@ -1076,7 +1092,7 @@ function diffRules(src: Source, out: Violation[]): void {
   const testFiles: string[] = [];
   for (const { path, added } of numstat(src)) {
     // Only source files count, on either side: a fixture or snapshot under a test path is neither.
-    if (isExcluded(path) || isLockfile(path) || !isSourceFile(src, path)) continue;
+    if (isExcluded(path) || isBenchFixture(path) || isLockfile(path) || !isSourceFile(src, path)) continue;
     if (isTestPath(path)) {
       if (added > 0) testFiles.push(path);
     }
@@ -1136,9 +1152,206 @@ function repoRules(src: Source, out: Violation[]): void {
   }
 }
 
+/** One changed path from `git diff --name-status`; `from` is the old path of a rename or copy. */
+type Change = { status: string; path: string; from?: string };
+
+/** Every path the change touches, renames detected so an unchanged move is not an addition. */
+function changedPaths(src: Source): Change[] {
+  const parts = git(["diff", "--name-status", "-z", "--find-renames", ...src.diff]).split("\0");
+  const rows: Change[] = [];
+  for (let i = 0; i < parts.length && parts[i] !== ""; ) {
+    const status = parts[i++] as string;
+    if (/^[RC]/.test(status)) rows.push({ status, from: parts[i++] as string, path: parts[i++] as string });
+    else rows.push({ status, path: parts[i++] as string });
+  }
+  return rows;
+}
+
+const LEGACY_PY_DEPS = /^(requirements.*\.txt|setup\.py|setup\.cfg|Pipfile|Pipfile\.lock|poetry\.lock)$/;
+const FLEET_INDEX_URL = "http://pkg-cache.rodaddy.live:3141/index/";
+const OFF_FLEET = /^#[ \t]*python-shape:[ \t]*off-fleet[ \t]+\S/;
+const TY_DEP = /^ty(?:[\s<>=!~;[]|$)/;
+const PY_STANDARD = "_DOCS/STANDARDS-python.md";
+
+/** One `key = value`: the table occurrence it sits in, every string in its value, and a bare scalar. */
+type TomlEntry = { section: number; key: string; strings: string[]; scalar: string };
+/** Table names in file order (index 0 is the root), entries and comments. */
+type Toml = { sections: string[]; entries: TomlEntry[]; comments: string[] };
+
+/**
+ * Just enough TOML for the python-shape rules; no parser ships in a hook.
+ * Headers are normalised (`["project"]` is `[project]`), and a multiline
+ * string or array is a value, never a line that could pass for a table.
+ */
+function scanToml(text: string): Toml {
+  const toml: Toml = { sections: [""], entries: [], comments: [] };
+  let i = 0;
+  const skip = (chars: string): void => {
+    while (i < text.length) {
+      if (text[i] === "#") {
+        const end = text.indexOf("\n", i) === -1 ? text.length : text.indexOf("\n", i);
+        toml.comments.push(text.slice(i, end));
+        i = end;
+      } else if (chars.includes(text[i] as string)) i++;
+      else return;
+    }
+  };
+  const str = (): string => {
+    const q = text[i] as string;
+    const close = text.startsWith(q.repeat(3), i) ? q.repeat(3) : q;
+    let s = "";
+    for (i += close.length; i < text.length && !text.startsWith(close, i); i++) {
+      if (close === q && text[i] === "\n") return s; // an unterminated one-line string ends at its line
+      if (q === '"' && text[i] === "\\") i++;
+      s += text[i] ?? "";
+    }
+    i += close.length;
+    return s;
+  };
+  const key = (stop: string): string => {
+    const parts = [""];
+    while (i < text.length && !stop.includes(text[i] as string)) {
+      const c = text[i] as string;
+      if (c === '"' || c === "'") parts[parts.length - 1] += str();
+      else {
+        if (c === ".") parts.push("");
+        else if (c !== " " && c !== "\t") parts[parts.length - 1] += c;
+        i++;
+      }
+    }
+    return parts.join(".");
+  };
+  const value = (entry: TomlEntry): void => {
+    const start = i;
+    const c = text[i];
+    if (c === '"' || c === "'") entry.strings.push(str());
+    else if (c === "[" || c === "{") {
+      const close = c === "[" ? "]" : "}";
+      for (i++, skip(" \t\r\n,"); i < text.length && text[i] !== close; skip(" \t\r\n,")) {
+        if (close === "}") {
+          key("=,}\n");
+          if (text[i] === "=") i++;
+          skip(" \t");
+        }
+        value(entry);
+      }
+      i++;
+    } else {
+      while (i < text.length && !",]}\n#".includes(text[i] as string)) i++;
+      entry.scalar = text.slice(start, i).trim();
+    }
+    if (i === start) i++; // a stray character never stalls the scan
+  };
+  for (skip(" \t\r\n"); i < text.length; skip(" \t\r\n")) {
+    if (text[i] === "[") {
+      const array = text[i + 1] === "[";
+      i += array ? 2 : 1;
+      const name = key("]\n");
+      i += array ? 2 : 1;
+      toml.sections.push(array ? `[[${name}]]` : `[${name}]`);
+      continue;
+    }
+    const entry: TomlEntry = { section: toml.sections.length - 1, key: key("=\n"), strings: [], scalar: "" };
+    if (text[i] === "=") i++;
+    skip(" \t");
+    value(entry);
+    toml.entries.push(entry);
+  }
+  return toml;
+}
+
+const dirOf = (path: string): string => (path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "");
+const inDir = (dir: string, name: string): string => (dir === "" ? name : `${dir}/${name}`);
+/** A directory and every ancestor up to the repo root (""), nearest first. */
+function dirsUp(dir: string): string[] {
+  const dirs = [dir];
+  while (dir !== "") dirs.push((dir = dirOf(dir)));
+  return dirs;
+}
+
+/** The values of `key` in table `table`, for every occurrence of that table. */
+const tomlStrings = (toml: Toml, table: string, key: string): string[] =>
+  toml.entries.filter((e) => toml.sections[e.section] === table && e.key === key).flatMap((e) => e.strings);
+
+/** Whether `dir` is a member of an ancestor's `[tool.uv.workspace]`: that root carries the index and the lock. */
+function workspaceMember(src: Source, files: Set<string>, dir: string): boolean {
+  return dirsUp(dir).slice(1).some((root) => {
+    const pyproject = inDir(root, "pyproject.toml");
+    if (!files.has(pyproject)) return false;
+    const toml = scanToml(read(src, pyproject));
+    const rel = root === "" ? dir : dir.slice(root.length + 1);
+    const hit = (key: string) => tomlStrings(toml, "[tool.uv.workspace]", key).some((glob) => matchesGlob(rel, glob));
+    return hit("members") && !hit("exclude");
+  });
+}
+
+/** The command a shebang runs: its program, or the one `env` (past its flags and assignments) starts. */
+function shebangCommand(line: string): string {
+  const words = line.slice(2).trim().split(/\s+/);
+  let at = 0;
+  if (baseName(words[0] ?? "") === "env") for (at = 1; at < words.length && /^-|=/.test(words[at] as string); at++);
+  return baseName(words[at] ?? "");
+}
+
+/**
+ * The python-shape rules (rtech-infra#4957 D3): new Python is a uv project or a
+ * PEP 723 script. P1, P3, P4 and P5 judge only what the change adds (a pure
+ * rename is a move, not an addition); P2 also judges a modified pyproject and
+ * one whose uv.lock the change deletes. A repo never turns red for files it
+ * already has.
+ */
+function pythonShapeRules(src: Source, out: Violation[]): void {
+  const files = new Set(src.files);
+  const pyprojects = new Map<string, boolean>(); // path -> added
+  const lockGone = (lock: string): void => {
+    const pyproject = inDir(dirOf(lock), "pyproject.toml");
+    if (baseName(lock) === "uv.lock" && !pyprojects.has(pyproject)) pyprojects.set(pyproject, false);
+  };
+  for (const { status, path, from } of changedPaths(src)) {
+    if (from !== undefined) lockGone(from);
+    if (status === "D") lockGone(path);
+    if (status === "D" || isExcluded(path) || isBenchFixture(path)) continue;
+    const added = status === "A" || status.startsWith("C") || (status.startsWith("R") && status !== "R100");
+    const name = baseName(path);
+    if (name === "pyproject.toml") pyprojects.set(path, added || pyprojects.get(path) === true);
+    else if (added && LEGACY_PY_DEPS.test(name)) {
+      out.push({ rule: "PY_LEGACY_DEPS", detail: `${path}: python-shape P1: use pyproject.toml + uv.lock (uv) (${PY_STANDARD})` });
+    } else if (added && files.has(path)) {
+      // files holds blobs only: a submodule (gitlink) is never read.
+      const first = read(src, path).split("\n", 1)[0] ?? "";
+      if (first.startsWith("#!") && /^python[\d.]*$/.test(shebangCommand(first))) {
+        out.push({ rule: "PY_BARE_SHEBANG", detail: `${path}: python-shape P5: one-off Python is a PEP 723 script: \`#!/usr/bin/env -S uv run --quiet --script\` plus a \`# /// script\` header (${PY_STANDARD})` });
+      }
+    }
+  }
+  for (const [path, added] of pyprojects) {
+    if (!files.has(path) || isExcluded(path) || isBenchFixture(path)) continue;
+    const toml = scanToml(read(src, path));
+    if (!toml.sections.includes("[project]")) continue;
+    const dir = dirOf(path);
+    if (!dirsUp(dir).some((d) => files.has(inDir(d, "uv.lock")))) {
+      out.push({ rule: "PY_NO_LOCK", detail: `${path}: python-shape P2: [project] without a uv.lock beside it or in a workspace root above; run \`uv lock\` and commit it (${PY_STANDARD})` });
+    }
+    if (!added || workspaceMember(src, files, dir)) continue;
+    const fleet = toml.sections.some(
+      (name, s) =>
+        name === "[[tool.uv.index]]" &&
+        toml.entries.some((e) => e.section === s && e.key === "url" && e.strings[0] === FLEET_INDEX_URL) &&
+        toml.entries.some((e) => e.section === s && e.key === "default" && e.scalar === "true"),
+    );
+    if (!fleet && !toml.comments.some((c) => OFF_FLEET.test(c))) {
+      out.push({ rule: "PY_NO_FLEET_INDEX", detail: `${path}: python-shape P3: add [[tool.uv.index]] url = "${FLEET_INDEX_URL}" default = true, or a \`# python-shape: off-fleet <reason>\` line (${PY_STANDARD})` });
+    }
+    const groups = toml.entries.filter((e) => toml.sections[e.section] === "[dependency-groups]");
+    if (!groups.some((e) => e.strings.some((s) => TY_DEP.test(s)))) {
+      out.push({ rule: "PY_NO_TY", detail: `${path}: python-shape P4: list "ty" in a [dependency-groups] group (dev = ["ty", ...]) and type-check with \`uv run ty check\` (${PY_STANDARD})` });
+    }
+  }
+}
+
 function usage(): never {
-  console.error("usage: test-gate.ts --range <base> <head> | --staged | --count [<rev>]");
-  process.exit(3);
+  console.error("test-gate: USAGE (2): bad arguments -- next: test-gate.ts --range <base> <head> | --staged | --count [<rev>]");
+  process.exit(2);
 }
 
 function main(argv: string[]): number {
@@ -1161,8 +1374,14 @@ function main(argv: string[]): number {
   const budget = budgetRules(src, count, violations);
   diffRules(src, violations);
   repoRules(src, violations);
-  for (const { rule, detail } of violations) console.error(`test-gate: ${rule}: ${detail}`);
-  if (violations.length > 0) return 1;
+  pythonShapeRules(src, violations);
+  for (const { rule, detail } of violations) console.log(`test-gate: ${rule}: ${detail}`);
+  if (violations.length > 0) {
+    console.error(
+      `test-gate: REFUSED (4): ${violations.length} test rule violation(s) -- next: fix each rule line on stdout (_DOCS/CODING_STANDARDS.md "## Testing"); no bypass exists`,
+    );
+    return 4;
+  }
   console.log(`test-gate: ok (${count} tests, budget ${budget})`);
   return 0;
 }
@@ -1170,7 +1389,7 @@ function main(argv: string[]): number {
 // The CLI runs only when executed; test-audit imports the rule exports above.
 // A Node without import.meta.main (before 24.2) would skip the CLI and exit 0: fail closed instead.
 if (import.meta.main === undefined) {
-  console.error("test-gate: harness error: needs Node 24.2 or newer");
+  console.error("test-gate: CANNOT-CHECK (3): harness error: needs Node 24.2 or newer -- next: run it with /opt/homebrew/opt/node@24/bin/node");
   process.exit(3);
 }
 if (import.meta.main) {
@@ -1178,8 +1397,8 @@ if (import.meta.main) {
     process.exitCode = main(process.argv.slice(2));
   } catch (err) {
     // Any throw is a harness failure, never a pass and never a rule verdict.
-    const why = err instanceof HarnessError ? err.message : String((err as Error)?.stack ?? err);
-    console.error(`test-gate: harness error: ${why}`);
+    const why = (err instanceof HarnessError ? err.message : String((err as Error)?.stack ?? err)).replace(/\s+/g, " ").trim();
+    console.error(`test-gate: CANNOT-CHECK (3): harness error: ${why} -- next: run it inside a git repo with valid revisions`);
     process.exitCode = 3;
   }
 }
