@@ -13,7 +13,7 @@
  *   - bin/qmd for production CLI runs
  *   - scripts/test-all.mjs for `npm test`
  *   - package.json test:bun / test:unit scripts for direct invocation
- * See CLAUDE.md for invoking `bun test` manually on darwin.
+ * See AGENTS.md for invoking `bun test` manually on darwin.
  */
 import { afterAll } from "bun:test";
 import { disposeDefaultLlamaCpp } from "./llm";

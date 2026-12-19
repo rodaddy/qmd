@@ -10,7 +10,7 @@ only when a session actually needed it.
    concluding a behaviour is a bug in our work.
 
 2. `qmd embed` and `qmd update` are GPU- and disk-bound and must never run
-   automatically (`CLAUDE.md`). A full re-embed pins hardware for minutes.
+   automatically (`AGENTS.md`). A full re-embed pins hardware for minutes.
    Time them deliberately; do not fire them to "check something."
 
 3. The librarian daemon (port 7141) serializes every qmd write on this

@@ -10,7 +10,7 @@ texts/
 .github/copilot/
 *.md
 !README.md
-!CLAUDE.md
+!AGENTS.md
 !CHANGELOG.md
 # Fork-local: records every downstream patch and why it exists. Must be tracked
 # or it does not survive a fresh clone -- which is how this fork previously

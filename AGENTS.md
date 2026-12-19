@@ -1,4 +1,10 @@
-# QMD - Query Markup Documents
+# qmd
+
+Development-wide rules: _base.md (always loaded) and Development/AGENTS.md (read it: Codex and Antigravity do not load it from this repo).
+
+Forge remote: https://git.rodaddy.live/rodaddy/qmd.git. Default branch: rodaddy/v2.6.3-repo-local, not main.
+
+## QMD - Query Markup Documents
 
 Use Bun instead of Node.js (`bun` not `node`, `bun install` not `npm install`).
 
